@@ -20,6 +20,11 @@ EXTRA_DIR=/etc/mumudvb
 # uhttpd 实例的 home 一致，否则 HLS 写在一处、HTTP 却从另一处读。
 HLS_DIR=/tmp/hls
 
+# 实例表，供 8090 网关按 /<段名>/ 前缀分发。每行：
+#   <段名> TAB <HLS 目录> TAB <HTTP 端口>
+# 端口为空表示该实例没开 HTTP 单播；没有这行表示该实例没开 HLS。
+INST_FILE=$GEN_DIR/instances
+
 # 以下 UCI 选项名与 mumudvb 配置指令名一一对应，直接透传
 TUNING_OPTS="card tuner delivery_system freq modulation coderate bandwidth \
 	trans_mode guardinterval isdbt_layer pol srate sat_number lnb_type \
@@ -38,6 +43,33 @@ GLOBAL_OPTS="autoconfiguration autoconf_ip4 autoconf_ip6 autoconf_radios \
 	sort_eit psi_tables_filtering dvr_buffer_size dvr_thread \
 	tuning_timeout timeout_no_diff check_status dont_send_scrambled \
 	filter_transport_error log_type log_header"
+
+# 求值 mumudvb 的端口表达式。
+#
+# port_http 不一定是数字，mumudvb 的 string_comput()（mumudvb.c:800）支持
+# "%card" / "%tuner" / "%server" 三个占位符加 "+" 和 "*"，比如
+# "4242 + %card*10" 就是让每个实例自动错开端口。这里按同样的规则算一遍，
+# 目的是把每个实例真正的端口写进实例表（8090 落地页、LuCI 拼链接要用）。
+# 算不出来就返回非 0，调用方当作"端口未知"处理。
+eval_port() {
+	local e card tuner
+	e="$1"
+	card="${2:-0}"
+	tuner="${3:-0}"
+
+	e=$(echo "$e" | sed -e "s/%card/$card/g" -e "s/%tuner/$tuner/g" -e "s/%server/0/g")
+	# 只放行数字、空格和 + *，其余一律当非法（避免把奇怪的东西喂给算术展开）
+	case "$e" in
+	''|*[!0-9+*[:space:]]*) return 1 ;;
+	esac
+
+	e=$(echo "$e" | tr -d ' ')
+	[ -n "$e" ] || return 1
+
+	# 包一层 subshell 才能吞掉算术错误的 stderr，否则 "4242+" 这种会在
+	# syslog 里留一行 "arithmetic syntax error"
+	( echo $((e)) ) 2>/dev/null || return 1
+}
 
 # 界面上有默认值、但旧配置里可能根本没有这个键（升级前建的 section、手写的
 # /etc/config/mumudvb 都可能缺）。不在这里补的话，生成的配置文件就会少这一行，
@@ -112,6 +144,7 @@ gen_config() {
 
 start_tuner() {
 	local cfg="$1" enabled conf hls hlsdir src url
+	local ucast port expr card tuner_idx
 
 	config_get_bool enabled "$cfg" enabled 1
 	[ "$enabled" = 1 ] || return 0
@@ -121,23 +154,32 @@ start_tuner() {
 	# HLS 目录先建出来：mumudvb 自己也会 mkpath，但 8090 网关的 CGI 会在
 	# mumudvb 之前就响应请求，目录不存在会直接 404。
 	config_get hls "$cfg" hls 0
+	hlsdir=''
 	case "$hls" in
 	1|on|yes|true|enabled)
 		config_get hlsdir "$cfg" hls_storage_dir "$HLS_DIR"
 		mkdir -p "$hlsdir" 2>/dev/null
 
-		# 把实际目录告诉 hls.cgi：它不读 UCI（CGI 里 fork 一次 uci 太贵），
-		# 只读这个小文件。多 tuner 用不同目录时只认第一条并告警 ——
-		# 8090 这个网关只能服务一个目录。
-		if [ ! -f "$GEN_DIR/hls_root" ]; then
-			echo "$hlsdir" > "$GEN_DIR/hls_root"
-		else
-			_root_used="$(cat "$GEN_DIR/hls_root" 2>/dev/null)"
-			[ "$_root_used" = "$hlsdir" ] || logger -t mumudvb \
-				"warning: '$cfg' writes HLS to '$hlsdir' but the 8090 gateway serves '$_root_used'; use one hls_storage_dir if you need the gateway"
-		fi
+		# hls_root 是"请求没带 /<段名>/ 前缀"时网关用的目录，取第一个实例；
+		# 多实例各自的目录记在 instances 里，网关按前缀分发。
+		[ -f "$GEN_DIR/hls_root" ] || echo "$hlsdir" > "$GEN_DIR/hls_root"
 		;;
 	esac
+
+	# HTTP 端口可能是个表达式，求值后记进实例表。
+	port=''
+	config_get_bool ucast "$cfg" unicast 0
+	if [ "$ucast" = 1 ]; then
+		config_get expr "$cfg" port_http 4242
+		config_get card "$cfg" card 0
+		config_get tuner_idx "$cfg" tuner 0
+		port=$(eval_port "$expr" "$card" "$tuner_idx") || port=''
+	fi
+
+	# 只记开了 HLS 的实例：没开 HLS 的目录不存在，落地页不该给它链接
+	if [ -n "$hlsdir" ]; then
+		printf '%s\t%s\t%s\n' "$cfg" "$hlsdir" "$port" >> "$INST_FILE"
+	fi
 
 	# http 模式：URL 必填，且要清掉上次残留的 fifo
 	if [ "$src" = "http" ] || [ "$src" = "https" ]; then
@@ -175,7 +217,7 @@ start_service() {
 	config_load mumudvb
 	mkdir -p "$RUN_DIR" "$GEN_DIR"
 	# 每次启动重算，避免 stop 后 CGI 还照着一个已经不存在的旧目录找文件
-	rm -f "$GEN_DIR/hls_root"
+	rm -f "$GEN_DIR/hls_root" "$INST_FILE"
 	# http 输入用的 fifo 全部重建，残留的会让 mumudvb 立刻读到 EOF 空转
 	rm -f "$RUN_DIR"/*.fifo
 

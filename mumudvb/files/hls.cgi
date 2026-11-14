@@ -14,39 +14,116 @@
 # 仍是原始路径（PATH_INFO 是空的，实测 SCRIPT_NAME=/cgi-bin/hls、
 # PATH_INFO=[]），脚本据此读文件、给出正确 Content-Type。
 #
+# 多实例
+# ------
+# /etc/init.d/mumudvb 每次启动会写一份实例表 /var/etc/mumudvb/instances：
+#
+#	<段名> TAB <HLS 目录> TAB <HTTP 端口>
+#
+# 于是每个实例的切片可以用 /<段名>/ 前缀访问，一个 8090 服务所有实例：
+#
+#	/card0/playlist.m3u8   /card0/1.m3u8   /card0/1_1234.ts
+#	/card1/playlist.m3u8   ...
+#
+# 不带前缀的 /playlist.m3u8 仍然可用，走 hls_root（第一个开了 HLS 的实例），
+# 保证单实例时代的老链接不会失效。
+#
 # 顺带修一个上游问题
 # ------------------
 # mumudvb 写的主播放列表用 "#EXTINF:0,名字" 标台（hls.c:290），而 HLS 规范
 # 里 master playlist 只能用 #EXT-X-STREAM-INF，#EXTINF 只属于媒体播放列表。
 # Safari / hls.js 判定为非法直接拒绝（VLC 是当普通 m3u 容错掉了，所以才会有
-# "VLC 能放、浏览器不能放"的错觉）。这里对 /playlist.m3u8 现转成合法格式。
+# "VLC 能放、浏览器不能放"的错觉）。这里对 playlist.m3u8 现转成合法格式。
 #
 # 注意：4242 端口那个 mumudvb 自带 HTTP 服务不用管，它的 Content-Type 是对的
 # （playlist.m3u -> audio/x-mpegurl，bysid/N -> video/mpeg）。
 
+INST_FILE=/var/etc/mumudvb/instances
 ROOT=/tmp/hls
 
-# init 会把实际使用的 hls_storage_dir 写到这个文件，读它保证两边目录一致；
-# 读不到（mumudvb 还没启动过）就回退到默认值。
+# 无前缀请求时的默认目录：单实例时代只有 hls_root，保留兼容
 if [ -r /var/etc/mumudvb/hls_root ]; then
 	_r=$(cat /var/etc/mumudvb/hls_root 2>/dev/null)
 	[ -n "$_r" ] && [ -d "$_r" ] && ROOT=$_r
 fi
 
+TAB=$(printf '\t')
+
+# 按段名查 HLS 目录，查不到返回非 0
+lookup_dir() {
+	[ -r "$INST_FILE" ] || return 1
+
+	while IFS="$TAB" read -r _n _d _p; do
+		if [ "$_n" = "$1" ] && [ -n "$_d" ]; then
+			printf '%s' "$_d"
+			return 0
+		fi
+	done < "$INST_FILE"
+
+	return 1
+}
+
+bad() {
+	printf 'Status: %s\r\nContent-Type: text/plain\r\n\r\n%s\n' "$1" "$2"
+	exit 0
+}
+
 uri=${REQUEST_URI:-/}
 uri=${uri%%\?*}
 uri=${uri%%#*}
 
-# 只接受 ROOT 下的单层文件名：挡掉目录穿越，别把 /tmp 里别的东西读出去
-# （/tmp/luci-sessions 是 LuCI 的会话文件，泄露等于交出后台登录态）
+# 挡掉目录穿越。注意这里只做粗筛，真正的隔离靠下面"只允许单层文件名"。
 case "$uri" in
-	*..*)
-		printf 'Status: 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nBad Request\n'
-		exit 0
-		;;
+	*..*) bad '400 Bad Request' 'Bad Request' ;;
 esac
 
-name=${uri#/}
+rel=${uri#/}
+
+# ---- 实例清单，给落地页用 ---------------------------------------------
+# 只暴露"有哪几个实例"，不暴露 UCI 里的其他内容。
+if [ "$rel" = "instances.json" ]; then
+	_body='['
+	_sep=''
+	if [ -r "$INST_FILE" ]; then
+		while IFS="$TAB" read -r _n _d _p; do
+			[ -n "$_n" ] || continue
+			_body="$_body$_sep{\"name\":\"$_n\",\"port\":\"$_p\"}"
+			_sep=','
+		done < "$INST_FILE"
+	fi
+	_body="$_body]"
+
+	printf 'Content-Type: application/json\r\n'
+	printf 'Cache-Control: no-cache\r\n'
+	printf 'Content-Length: %s\r\n\r\n' "$(printf '%s' "$_body" | wc -c)"
+	[ "$REQUEST_METHOD" = "HEAD" ] && exit 0
+	printf '%s\n' "$_body"
+	exit 0
+fi
+
+# ---- 路径解析 ---------------------------------------------------------
+# /<段名>/<文件>  ->  用该实例的目录
+# /<文件>         ->  用默认目录（hls_root）
+name=$rel
+case "$rel" in
+*/*)
+	seg=${rel%%/*}
+	rest=${rel#*/}
+
+	# 只允许两层，再深就当不存在（切片本来也只是单层文件名）
+	case "$rest" in
+	*/*|'') bad '404 Not Found' 'Not Found' ;;
+	esac
+
+	if ! d=$(lookup_dir "$seg"); then
+		bad '404 Not Found' 'Not Found'
+	fi
+
+	ROOT=$d
+	name=$rest
+	;;
+esac
+
 [ -n "$name" ] || name=playlist.m3u8
 file="$ROOT/$name"
 
@@ -55,7 +132,7 @@ case "$name" in
 	*)   ext='' ;;
 esac
 
-# 白名单：不认识的扩展名一律 403，避免 /tmp 里被塞东西后顺带暴露
+# 白名单：不认识的扩展名一律 403，避免目录里被塞东西后顺带暴露
 case "$ext" in
 	m3u8|m3u) ctype='application/vnd.apple.mpegurl'; cache='no-cache' ;;
 	ts)       ctype='video/mp2t';                    cache='max-age=60' ;;
@@ -68,17 +145,12 @@ case "$ext" in
 	*)        ctype='' ;;
 esac
 
-if [ -z "$ctype" ]; then
-	printf 'Status: 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nForbidden\n'
-	exit 0
-fi
+[ -n "$ctype" ] || bad '403 Forbidden' 'Forbidden'
+[ -f "$file" ] || bad '404 Not Found' 'Not Found'
 
-if [ ! -f "$file" ]; then
-	printf 'Status: 404 Not Found\r\nContent-Type: text/plain\r\n\r\nNot Found\n'
-	exit 0
-fi
-
-# 把 mumudvb 那个不合规的 master 转成标准写法
+# 把 mumudvb 那个不合规的 master 转成标准写法。
+# 子列表写的是相对名（1.m3u8），浏览器会相对当前 URL 解析，
+# 所以 /card0/playlist.m3u8 里的 1.m3u8 自然变成 /card0/1.m3u8。
 transform_master() {
 	_out='#EXTM3U
 #EXT-X-VERSION:3'

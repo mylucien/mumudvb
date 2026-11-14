@@ -7,12 +7,15 @@
 <style>
   :root { color-scheme: light dark; }
   body { font: 15px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;
-         margin: 0; padding: 24px; max-width: 720px; }
+         margin: 0; padding: 24px; max-width: 760px; }
   h1 { font-size: 20px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 0 0 2px; }
   p.sub { margin: 0 0 20px; opacity: .7; font-size: 13px; }
-  ul { list-style: none; padding: 0; margin: 0; }
+  ul { list-style: none; padding: 0; margin: 8px 0 0; }
   li { border: 1px solid rgba(128,128,128,.3); border-radius: 8px;
-       padding: 12px 14px; margin-bottom: 8px; }
+       padding: 10px 14px; margin-bottom: 8px; }
+  section.inst { border-top: 2px solid rgba(128,128,128,.25);
+                 padding-top: 16px; margin-top: 8px; }
   a { color: #2b7de9; text-decoration: none; }
   a:hover { text-decoration: underline; }
   .links { margin-top: 6px; font-size: 13px; display: flex;
@@ -22,62 +25,135 @@
 </head>
 <body>
 <h1>MuMuDVB · HLS</h1>
-<p class="sub">本页由 8090 网关提供，切片来自 mumudvb 的 HLS 输出。</p>
+<p class="sub">本页由 8090 网关提供。每个启用了 HLS 的实例一组，切片来自 mumudvb 的 HLS 输出。</p>
 
-<p><a href="/playlist.m3u8">▸ 总播放列表 playlist.m3u8</a></p>
-
-<ul id="ch"><li class="muted">正在读取频道…</li></ul>
+<div id="inst"><p class="muted">正在读取实例…</p></div>
 
 <script>
 (function () {
-	var box = document.getElementById('ch');
+	var box = document.getElementById('inst');
 	var host = location.hostname;
 
-	function row(c) {
+	function el(tag, cls, text) {
+		var n = document.createElement(tag);
+		if (cls) n.className = cls;
+		if (text != null) n.textContent = text;
+		return n;
+	}
+
+	function link(href, text) {
+		var n = document.createElement('a');
+		n.href = href;
+		n.textContent = text;
+		return n;
+	}
+
+	function channelRow(inst, c) {
 		var sid = c.service_id;
-		var li = document.createElement('li');
+		var li = el('li');
 
-		var h = document.createElement('div');
-		h.textContent = c.name + (c.is_up ? '' : '（未就绪）');
-		li.appendChild(h);
+		li.appendChild(el('div', null, c.name + (c.is_up ? '' : '（未就绪）')));
 
-		var d = document.createElement('div');
-		d.className = 'links';
+		var d = el('div', 'links');
+		d.appendChild(link('/' + encodeURIComponent(inst.name) + '/' + sid + '.m3u8', 'HLS'));
 
-		var a1 = document.createElement('a');
-		a1.href = '/' + sid + '.m3u8';
-		a1.textContent = 'HLS';
-		d.appendChild(a1);
+		if (inst.port)
+			d.appendChild(link('http://' + host + ':' + inst.port + '/bysid/' + sid, 'HTTP TS'));
 
-		var a2 = document.createElement('a');
-		a2.href = 'http://' + host + ':4242/bysid/' + sid;
-		a2.textContent = 'HTTP TS';
-		d.appendChild(a2);
-
-		var sp = document.createElement('span');
-		sp.className = 'muted';
-		sp.textContent = c.ip_multicast + ':' + c.port_multicast;
-		d.appendChild(sp);
-
+		d.appendChild(el('span', 'muted', c.ip_multicast + ':' + c.port_multicast));
 		li.appendChild(d);
+
 		return li;
 	}
 
-	// mumudvb 的 HTTP 服务带 Access-Control-Allow-Origin: *，跨端口可以直接取
-	fetch('http://' + host + ':4242/channels_list.json', { cache: 'no-store' })
+	/* 频道列表来自各实例自己的 mumudvb HTTP 服务（端口不同），
+	   那边带 Access-Control-Allow-Origin: *，跨端口可以直接取 */
+	function addChannels(ul, inst) {
+		if (!inst.port) {
+			ul.appendChild(el('li', 'muted', '这个实例没开 HTTP 单播，只能用上面的 HLS 列表。'));
+			return;
+		}
+
+		fetch('http://' + host + ':' + inst.port + '/channels_list.json', { cache: 'no-store' })
+			.then(function (r) { if (!r.ok) throw 0; return r.json(); })
+			.then(function (list) {
+				ul.innerHTML = '';
+				if (!Array.isArray(list) || !list.length) {
+					ul.appendChild(el('li', 'muted', '还没有发现频道。'));
+					return;
+				}
+				list.forEach(function (c) { ul.appendChild(channelRow(inst, c)); });
+			})
+			.catch(function () {
+				ul.innerHTML = '';
+				ul.appendChild(el('li', 'muted',
+					'读不到这个实例的频道：HTTP 单播没开、服务没起，或端口不是 ' + inst.port + '。'));
+			});
+	}
+
+	function group(inst) {
+		var wrap = el('section', 'inst');
+
+		wrap.appendChild(el('h2', null, inst.name));
+
+		var d = el('div', 'links');
+		d.appendChild(link('/' + encodeURIComponent(inst.name) + '/playlist.m3u8', 'HLS 总列表'));
+		if (inst.port)
+			d.appendChild(link('http://' + host + ':' + inst.port + '/', 'HTTP 单播首页'));
+		wrap.appendChild(d);
+
+		var ul = el('ul');
+		ul.appendChild(el('li', 'muted', '正在读取频道…'));
+		wrap.appendChild(ul);
+		addChannels(ul, inst);
+
+		return wrap;
+	}
+
+	/* 老版本网关没有 /instances.json，退回到单实例行为：
+	   根路径的 HLS 列表 + 4242 的频道 */
+	function fallback() {
+		box.innerHTML = '';
+
+		var p = el('p');
+		p.appendChild(link('/playlist.m3u8', '▸ 总播放列表 playlist.m3u8'));
+		box.appendChild(p);
+
+		var ul = el('ul');
+		ul.appendChild(el('li', 'muted', '正在读取频道…'));
+		box.appendChild(ul);
+
+		fetch('http://' + host + ':4242/channels_list.json', { cache: 'no-store' })
+			.then(function (r) { if (!r.ok) throw 0; return r.json(); })
+			.then(function (list) {
+				ul.innerHTML = '';
+				if (!Array.isArray(list) || !list.length) {
+					ul.appendChild(el('li', 'muted', '没有频道。'));
+					return;
+				}
+				list.forEach(function (c) { ul.appendChild(channelRow({ name: '', port: '4242' }, c)); });
+			})
+			.catch(function () {
+				ul.innerHTML = '';
+				ul.appendChild(el('li', 'muted',
+					'读取频道列表失败：HTTP 单播可能未启用，或者端口不是 4242。上面的总列表仍然可用。'));
+			});
+	}
+
+	fetch('/instances.json', { cache: 'no-store' })
 		.then(function (r) { if (!r.ok) throw 0; return r.json(); })
 		.then(function (list) {
 			box.innerHTML = '';
-			if (!list.length) {
-				box.innerHTML = '<li class="muted">没有频道</li>';
+
+			if (!Array.isArray(list) || !list.length) {
+				box.appendChild(el('p', 'muted',
+					'没有启用 HLS 的实例。到 LuCI 的「服务 → MuMuDVB」里打开 HLS 输出。'));
 				return;
 			}
-			list.forEach(function (c) { box.appendChild(row(c)); });
+
+			list.forEach(function (inst) { box.appendChild(group(inst)); });
 		})
-		.catch(function () {
-			box.innerHTML = '<li class="muted">读取频道列表失败：HTTP 单播可能未启用，'
-				+ '或者端口不是 4242。上面的总列表仍然可用。</li>';
-		});
+		.catch(fallback);
 })();
 </script>
 </body>

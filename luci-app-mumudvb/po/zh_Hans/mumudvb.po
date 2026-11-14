@@ -19,6 +19,36 @@ msgstr "重启失败（退出码 %d）。"
 msgid "Restart failed: %s"
 msgstr "重启失败：%s"
 
+msgid "Nothing was changed — only multicast addresses still conflict, and those must be fixed by hand."
+msgstr "没有做任何修改 —— 只剩组播地址冲突，那个需要手动处理。"
+
+msgid "Updated %d setting(s). The page will reload."
+msgstr "已修改 %d 项设置，页面会自动刷新。"
+
+msgid "Save failed: %s"
+msgstr "保存失败：%s"
+
+msgid "Configuration conflicts"
+msgstr "配置冲突"
+
+msgid "Every enabled tuner runs as its own mumudvb process, but these settings are shared. Duplicates fail silently, so they have to be unique per instance."
+msgstr "每个启用的调谐器都是一个独立的 mumudvb 进程，但下面这些设置是共用的。重复时不会报错，只会静默失效，所以必须每个实例各不相同。"
+
+msgid "HTTP port %s is used by both \"%s\" and \"%s\" — the second one cannot bind, and its /bysid/ links silently stop working."
+msgstr "HTTP 端口 %s 被“%s”和“%s”同时占用：后一个无法监听，它的 /bysid/ 链接会静默失效。"
+
+msgid "HLS directory %s is shared by \"%s\" and \"%s\" — their playlist.m3u8 and same-SID chunks overwrite each other."
+msgstr "HLS 目录 %s 被“%s”和“%s”共用：两边的 playlist.m3u8 会互相覆盖，service id 相同的切片也会撞名。"
+
+msgid "Multicast template %s is shared by \"%s\" and \"%s\" — different channels get the same group addresses."
+msgstr "组播模板 %s 被“%s”和“%s”共用：两个实例里不同的频道会发到同一批组播地址。"
+
+msgid "Fix ports and HLS directories"
+msgstr "自动修正端口与 HLS 目录"
+
+msgid "The button only reassigns ports and HLS directories. Multicast addresses are left alone — change autoconf_ip4 yourself if the warning above mentions them."
+msgstr "这个按钮只重新分配端口和 HLS 目录。组播地址不动 —— 如果上面的提示里出现了组播冲突，请自行修改 autoconf_ip4。"
+
 msgid "Output addresses"
 msgstr "输出地址"
 
@@ -349,6 +379,12 @@ msgstr "HTTP 端口"
 msgid "Default 4242. / is the index page, /playlist.m3u the playlist, /bynumber/1 the first channel."
 msgstr "默认 4242。可用路径：/ 索引页、/playlist.m3u 播放列表、/bynumber/1 第 1 个频道（另有 /bysid/<SID>、/byname/<名称>）。"
 
+msgid "When several tuners are enabled, give each one its own port. Expressions are allowed too, e.g. \"4242 + %card*10\"."
+msgstr "启用多个调谐器时，每个实例都要有自己的端口。也支持表达式，例如“4242 + %card*10”。"
+
+msgid "Enter a port between 1 and 65535, or an expression such as \"4242 + %card*10\"."
+msgstr "请填写 1-65535 的端口，或形如“4242 + %card*10”的表达式。"
+
 msgid "Multicast port"
 msgstr "组播端口"
 
@@ -388,8 +424,8 @@ msgstr "mumudvb 自己的 HTTP 端口不提供 .m3u8/.ts，本包另外挂了一
 msgid "HLS directory"
 msgstr "HLS 目录"
 
-msgid "Chunks are written here and served by the uhttpd instance on port 8090, so this must stay /tmp/hls unless you also change that instance."
-msgstr "切片写在这里，由 8090 端口的 uhttpd 实例对外提供；除非你同时改了那个实例，否则请保持 /tmp/hls。"
+msgid "Chunks are written here and served by the gateway on port %s under the section name. Every HLS instance needs its own directory, otherwise their playlists and same-SID chunks overwrite each other."
+msgstr "切片写在这里，由 %s 端口的网关按段名对外提供。每个启用 HLS 的实例都要有自己的目录，否则播放列表会互相覆盖，service id 相同的切片也会撞名。"
 
 msgid "HLS segment length"
 msgstr "HLS 切片长度"

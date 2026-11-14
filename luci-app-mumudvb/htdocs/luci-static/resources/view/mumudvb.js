@@ -28,6 +28,67 @@ function urlFor(port, path) {
 	return 'http://' + window.location.hostname + (port ? ':' + port : '') + path;
 }
 
+/* UCI 布尔值可能是 1/on/yes/true/enabled，别只认 '1' */
+function isOn(v) {
+	return v === '1' || v === 'on' || v === 'yes' || v === 'true' || v === 'enabled';
+}
+
+/*
+ * 求值 mumudvb 的端口表达式。
+ *
+ * port_http 不一定是数字：mumudvb 用 string_comput()（mumudvb.c:800）把
+ * %card / %tuner / %server 替换掉之后，按 + 和 * 求值，所以可以写
+ * "4242 + %card*10" 让每个实例自动错开端口。
+ *
+ * 这里手写一遍同样的求值，而不是用 Function()：
+ *   1) 不用 eval 类构造器，省得踩 CSP；
+ *   2) mumudvb 本身也只支持 + 和 *（string_comput/string_mult 递归下降），
+ *      语法完全对得上，不需要通用表达式引擎。
+ *
+ * 算不出来返回 null，调用方退回默认 4242。
+ */
+function evalPort(expr, card, tuner) {
+	var s = (expr == null || expr === '') ? '4242' : String(expr);
+
+	s = s.replace(/%card/g, String(card))
+	     .replace(/%tuner/g, String(tuner))
+	     .replace(/%server/g, '0')
+	     .replace(/\s+/g, '');
+
+	if (!/^[0-9+*]+$/.test(s))
+		return null;
+
+	var total = 0;
+	var terms = s.split('+');
+
+	for (var i = 0; i < terms.length; i++) {
+		if (!terms[i].length)
+			return null;
+
+		var factors = terms[i].split('*');
+		var prod = 1;
+
+		for (var j = 0; j < factors.length; j++) {
+			if (!/^\d+$/.test(factors[j]))
+				return null;
+			prod *= parseInt(factors[j], 10);
+		}
+
+		total += prod;
+	}
+
+	return (total > 0 && total < 65536) ? total : null;
+}
+
+/* 某个 tuner 段实际监听的 HTTP 端口（算不出来就按 mumudvb 的默认 4242） */
+function httpPortOf(cfg) {
+	var card = uci.get('mumudvb', cfg, 'card') || '0';
+	var tuner = uci.get('mumudvb', cfg, 'tuner') || '0';
+	var p = evalPort(uci.get('mumudvb', cfg, 'port_http'), card, tuner);
+
+	return (p == null) ? 4242 : p;
+}
+
 /* navigator.clipboard 只在安全上下文可用，而 LuCI 一般跑在 http://<ip>，
    所以必须有 execCommand 这条回退路径，否则按钮在 http 下完全没反应 */
 function copyText(text) {
@@ -89,6 +150,200 @@ function restartService() {
 }
 
 /*
+ * 多实例冲突检测
+ * --------------
+ * 每个启用的 tuner 段 = 一个独立的 mumudvb 进程，但下面三项是"每一路都要
+ * 独占一份"的资源，默认值又完全一样，所以多开必然撞：
+ *
+ *   port_http        都听 4242 -> 第二个 bind 失败。源码在 unicast_http.c:404
+ *                    只打一条 MSG_WARN 就返回 -1，而 mumudvb.c:1285 不检查
+ *                    返回值：进程不崩、组播和 HLS 照常，只有 4242 单播静默
+ *                    失效，极难排查
+ *   hls_storage_dir  都写 /tmp/hls -> playlist.m3u8 互相覆盖，切片名是
+ *                    <service_id>_<时间戳>.ts，sid 相同直接撞
+ *   autoconf_ip4     默认模板带 %card，非 DVB 源的 card 都是 0 -> 两个实例
+ *                    把不同频道发到同一批组播地址
+ *
+ * 这里只检测和提示，不偷偷改配置。端口和 HLS 目录是纯本地资源，可以一键
+ * 错开；组播地址影响下游播放器（可能已经写死在别处），只报告不动手。
+ */
+function tunerInfo(t) {
+	var cfg = t['.name'];
+	var card = uci.get('mumudvb', cfg, 'card') || '0';
+	var tuner = uci.get('mumudvb', cfg, 'tuner') || '0';
+	var unicast = isOn(uci.get('mumudvb', cfg, 'unicast'));
+	var hls = isOn(uci.get('mumudvb', cfg, 'hls'));
+
+	return {
+		cfg: cfg,
+		label: uci.get('mumudvb', cfg, 'name') || cfg,
+		enabled: uci.get('mumudvb', cfg, 'enabled') !== '0',
+		unicast: unicast,
+		port: unicast ? evalPort(uci.get('mumudvb', cfg, 'port_http'), card, tuner) : null,
+		hls: hls,
+		dir: hls ? (uci.get('mumudvb', cfg, 'hls_storage_dir') || '/tmp/hls') : null,
+		/* %number 是每个频道的编号，冲突与否只看前缀，所以保留原样 */
+		net: (uci.get('mumudvb', cfg, 'autoconf_ip4') || '239.100.%card.%number')
+			.replace(/%card/g, card)
+			.replace(/%server/g, '0')
+	};
+}
+
+function findConflicts(list) {
+	var issues = [];
+	var ports = {}, dirs = {}, nets = {};
+
+	list.forEach(function (it) {
+		if (!it.enabled)
+			return;
+
+		if (it.port != null) {
+			if (ports[it.port] != null)
+				issues.push({ kind: 'port', value: String(it.port), a: ports[it.port], b: it.label });
+			else
+				ports[it.port] = it.label;
+		}
+
+		if (it.dir) {
+			if (dirs[it.dir] != null)
+				issues.push({ kind: 'dir', value: it.dir, a: dirs[it.dir], b: it.label });
+			else
+				dirs[it.dir] = it.label;
+		}
+
+		if (nets[it.net] != null)
+			issues.push({ kind: 'net', value: it.net, a: nets[it.net], b: it.label });
+		else
+			nets[it.net] = it.label;
+	});
+
+	return issues;
+}
+
+/* 把端口 / HLS 目录错开。只动冲突涉及的两类，组播地址不碰。 */
+function applyFixes(list, issues) {
+	var kinds = {};
+	issues.forEach(function (x) { kinds[x.kind] = true; });
+
+	var changed = 0;
+	var nextPort = 4242;
+	var seenPort = {}, seenDir = {};
+
+	list.forEach(function (it) {
+		if (!it.enabled)
+			return;
+
+		if (kinds.port && it.unicast) {
+			/* 从 4242 起按 10 递增：和 README 里推荐的
+			   "4242 + %card*10" 同一个节奏，好记，中间也留了空档。
+			   求值后本来就落在正确位置的实例不动，表达式得以保留。 */
+			while (seenPort[nextPort] || nextPort >= 65536)
+				nextPort += 10;
+
+			if (it.port !== nextPort) {
+				uci.set('mumudvb', it.cfg, 'port_http', String(nextPort));
+				changed++;
+			}
+
+			seenPort[nextPort] = true;
+			nextPort += 10;
+		}
+
+		if (kinds.dir && it.hls) {
+			var dir = it.dir;
+
+			if (seenDir[dir])
+				dir = dir.replace(/\/+$/, '') + '/' + it.cfg;
+
+			if (dir !== it.dir) {
+				uci.set('mumudvb', it.cfg, 'hls_storage_dir', dir);
+				changed++;
+			}
+
+			seenDir[dir] = true;
+		}
+	});
+
+	if (!changed) {
+		ui.addNotification(null, E('p', {},
+			_('Nothing was changed — only multicast addresses still conflict, and those must be fixed by hand.')));
+		return;
+	}
+
+	return uci.save()
+		.then(function () { return uci.apply(); })
+		.then(function () {
+			ui.addNotification(null, E('p', {},
+				_('Updated %d setting(s). The page will reload.').format(changed)));
+
+			/* 必须重载：表单里还是旧值，不刷新的话下次"保存并应用"
+			   会把刚写进去的修正又盖回去 */
+			window.setTimeout(function () { window.location.reload(); }, 1200);
+		})
+		.catch(function (err) {
+			ui.addNotification(null, E('p', {}, _('Save failed: %s').format(err)));
+		});
+}
+
+function sectionConflicts(tuners) {
+	if (!tuners || !tuners.length)
+		return null;
+
+	var list = tuners.map(tunerInfo);
+	var issues = findConflicts(list);
+
+	if (!issues.length)
+		return null;
+
+	var sec = E('div', {
+		'class': 'cbi-section',
+		'style': 'border-inline-start:4px solid #c00;padding-inline-start:12px'
+	}, [
+		E('h3', { 'style': 'color:#c00;margin-top:0' }, _('Configuration conflicts')),
+		E('p', { 'class': 'cbi-value-description' },
+			_('Every enabled tuner runs as its own mumudvb process, but these settings are shared. Duplicates fail silently, so they have to be unique per instance.'))
+	]);
+
+	var ul = E('ul', { 'style': 'color:#c00;margin:.5rem 0 .75rem 1.1rem;padding:0' });
+
+	issues.forEach(function (it) {
+		var text;
+
+		if (it.kind === 'port')
+			text = _('HTTP port %s is used by both "%s" and "%s" — the second one cannot bind, and its /bysid/ links silently stop working.')
+				.format(it.value, it.a, it.b);
+		else if (it.kind === 'dir')
+			text = _('HLS directory %s is shared by "%s" and "%s" — their playlist.m3u8 and same-SID chunks overwrite each other.')
+				.format(it.value, it.a, it.b);
+		else
+			text = _('Multicast template %s is shared by "%s" and "%s" — different channels get the same group addresses.')
+				.format(it.value, it.a, it.b);
+
+		ul.appendChild(E('li', { 'style': 'list-style:disc' }, text));
+	});
+
+	sec.appendChild(ul);
+
+	sec.appendChild(E('button', {
+		'type': 'button',
+		'class': 'btn cbi-button cbi-button-apply',
+		'style': 'flex:0 0 auto;width:auto',
+		'click': function (ev) {
+			ev.preventDefault();
+			ev.stopPropagation();
+			/* 不用 createHandlerFn：它会把按钮 disabled + spinning 直到
+			   promise settle，一旦出错看起来就是"点了没反应" */
+			return applyFixes(list, issues);
+		}
+	}, _('Fix ports and HLS directories')));
+
+	sec.appendChild(E('p', { 'class': 'cbi-value-description' },
+		_('The button only reassigns ports and HLS directories. Multicast addresses are left alone — change autoconf_ip4 yourself if the warning above mentions them.')));
+
+	return sec;
+}
+
+/*
  * 「输出地址」卡片：三个总入口，纯静态推算，不等服务起来。
  *
  * 刻意不用 cbi-section-node 装这一块：部分主题里它是
@@ -103,7 +358,9 @@ function sectionLinks(tuner) {
 	}
 
 	var cfg = tuner['.name'];
-	var uport = uci.get('mumudvb', cfg, 'port_http') || '4242';
+	/* 端口可能是 "4242 + %card*10" 这种表达式，必须求值后再拼 URL，
+	   否则链接里会原样带出 %card */
+	var uport = httpPortOf(cfg);
 	var uOn = uci.get('mumudvb', cfg, 'unicast') === '1';
 	var hOn = uci.get('mumudvb', cfg, 'hls') === '1';
 
@@ -146,7 +403,7 @@ function sectionLinks(tuner) {
 			urlFor(uport, '/playlist.m3u'), uOn),
 		line(_('HLS'), _('Segment based, works in browsers; served by the gateway on port %s.').format(HLS_PORT) + ' ' +
 			_('iOS Safari may refuse streams whose audio is AC3 — use the HTTP unicast URL there instead.'),
-			urlFor(HLS_PORT, '/playlist.m3u8'), hOn)
+			urlFor(HLS_PORT, '/' + cfg + '/playlist.m3u8'), hOn)
 	]);
 
 	sec.appendChild(tbl);
@@ -172,7 +429,7 @@ function sectionChannels(tuner) {
 	}
 
 	var cfg = tuner['.name'];
-	var uport = uci.get('mumudvb', cfg, 'port_http') || '4242';
+	var uport = httpPortOf(cfg);
 
 	box.appendChild(E('p', { 'class': 'cbi-value-description' }, _('Reading channels…')));
 
@@ -207,7 +464,7 @@ function sectionChannels(tuner) {
 					'href': urlFor(uport, '/bysid/' + sid), 'target': '_blank', 'rel': 'noopener'
 				}, '/bysid/' + sid)),
 				E('td', { 'class': 'td' }, E('a', {
-					'href': urlFor(HLS_PORT, '/' + sid + '.m3u8'), 'target': '_blank', 'rel': 'noopener'
+					'href': urlFor(HLS_PORT, '/' + cfg + '/' + sid + '.m3u8'), 'target': '_blank', 'rel': 'noopener'
 				}, sid + '.m3u8'))
 			]));
 		});
@@ -505,10 +762,28 @@ return view.extend({
 			_('Serves every channel as an HTTP TS stream plus a playlist and a status page.'));
 		o.modalonly = true;
 
+		/*
+		 * 端口允许表达式：mumudvb 支持 "%card/%tuner/%server + *"，多实例时
+		 * "4242 + %card*10" 就能自动错开。datatype 不能写 'port'，否则表达式
+		 * 直接被拒，所以改成 string + 自定义 validate。
+		 */
 		o = s.option(form.Value, 'port_http', _('HTTP port'),
-			_('Default 4242. / is the index page, /playlist.m3u the playlist, /bynumber/1 the first channel.'));
+			_('Default 4242. / is the index page, /playlist.m3u the playlist, /bynumber/1 the first channel.') + ' ' +
+			_('When several tuners are enabled, give each one its own port. Expressions are allowed too, e.g. "4242 + %card*10".'));
 		o.default = '4242';
-		o.datatype = 'port';
+		o.datatype = 'string';
+		o.validate = function (section_id, value) {
+			if (value == null || value === '')
+				return true;
+
+			var probe = String(value)
+				.replace(/%card/g, '0')
+				.replace(/%tuner/g, '0')
+				.replace(/%server/g, '0');
+
+			return (evalPort(probe, 0, 0) != null) ? true
+				: _('Enter a port between 1 and 65535, or an expression such as "4242 + %card*10".');
+		};
 		o.depends('unicast', '1');
 		o.modalonly = true;
 
@@ -544,7 +819,7 @@ return view.extend({
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'hls_storage_dir', _('HLS directory'),
-			_('Chunks are written here and served by the uhttpd instance on port 8090, so this must stay /tmp/hls unless you also change that instance.'));
+			_('Chunks are written here and served by the gateway on port %s under the section name. Every HLS instance needs its own directory, otherwise their playlists and same-SID chunks overwrite each other.').format(HLS_PORT));
 		o.placeholder = '/tmp/hls';
 		o.depends('hls', '1');
 		o.modalonly = true;
@@ -579,12 +854,18 @@ return view.extend({
 		return m.render().then(function (formNode) {
 			var tuners = uci.sections('mumudvb', 'tuner') || [];
 			var tuner = tuners[0];
+			var conflicts = sectionConflicts(tuners);
+			var nodes = [];
 
-			return E('div', {}, [
-				formNode,
-				sectionLinks(tuner),
-				sectionChannels(tuner)
-			]);
+			/* 冲突提示放最上面：它意味着某个实例的某条输出已经悄悄失效了 */
+			if (conflicts)
+				nodes.push(conflicts);
+
+			nodes.push(formNode);
+			nodes.push(sectionLinks(tuner));
+			nodes.push(sectionChannels(tuner));
+
+			return E('div', {}, nodes);
 		});
 	}
 });

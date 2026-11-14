@@ -130,6 +130,41 @@ config tuner 'card0'
 剥头逻辑用七种输入单独跑过（标准 12 字节头、CC=2、X 扩展、裸 TS 误配、
 不配 rtp、尾部半包、只有头没载荷），都能还原出完整的 188 字节对齐 TS。
 
+### 6. 多实例：三个默认值会打架
+
+一个 tuner 段就是一个独立的 mumudvb 进程，五种输入源可以随便混着跑
+（DVB 卡 + UDP + HTTP + 文件同时开都没问题）。但下面三项是"每一路要独占一份"
+的资源，**默认值完全一样，多开必撞**，而且撞了不报错：
+
+| 项 | 默认值 | 撞了会怎样 |
+|---|---|---|
+| `port_http` | 都是 4242 | 第二个实例 bind 失败。源码在 `unicast_http.c:404` 只打一条 `MSG_WARN` 就返回 `-1`，而 `mumudvb.c:1285` **不检查返回值**：进程不崩、组播和 HLS 照常，只有 4242 单播静默失效 |
+| `hls_storage_dir` | 都是 `/tmp/hls` | `playlist.m3u8` 互相覆盖；切片名是 `<service_id>_<时间戳>.ts`，sid 相同直接撞名 |
+| `autoconf_ip4` | `239.100.%card.%number` | `%card` 取 `card` 参数，非 DVB 源默认都是 0 → 两个实例把不同频道发到同一批组播地址 |
+
+`port_http` 支持表达式（mumudvb 的 `string_comput()` 认 `%card` / `%tuner` /
+`%server` 加 `+` 和 `*`），所以最省事的写法是让它自动错开：
+
+```sh
+for i in 0 1; do
+    uci set mumudvb.@tuner[$i].card="$i"
+    uci set mumudvb.@tuner[$i].port_http='4242 + %card*10'
+    uci set mumudvb.@tuner[$i].hls_storage_dir="/tmp/hls/card$i"
+    uci set mumudvb.@tuner[$i].autoconf_ip4="239.10$i.%card.%number"
+done
+```
+
+`card` 在非 DVB 模式下也要设 —— 它不影响输入，只是被 `%card` 当变量用。
+
+**LuCI 会自动检查这些冲突**：设置页顶上一旦发现重复，会红字列出是哪个实例和
+哪个实例撞了，并提供「自动修正端口与 HLS 目录」按钮（按 4242/4252/4262 递增，
+目录改成 `<原目录>/<段名>`）。**组播地址不会自动改** —— 它影响下游播放器，
+可能已经在别处写死了，只提示不代劳。
+
+> 注意：如果只把 HLS 目录改开但端口没改，两个实例都能落盘，但只有一个能通过
+> 4242 出单播流。反过来只改端口不改目录，HLS 就互相覆盖。所以要么两样都改，
+> 要么用上面那段循环一次配好。
+
 ## 五、版本
 
 固定在上游 `mumudvb2` 分支 commit `ce2db87f23`（2026-09-13）。
@@ -262,11 +297,25 @@ uhttpd.mumudvb_hls
 ```
 
 ```sh
-http://<路由器IP>:8090/            落地页（列出各台，可点播）
+# 单实例时的老写法（不带前缀，走第一个开了 HLS 的实例）
+http://<路由器IP>:8090/            落地页（列出所有实例和各自的频道）
 http://<路由器IP>:8090/playlist.m3u8
-http://<路由器IP>:8090/1.m3u8      单台，按 service id 命名
-http://<路由器IP>:8090/1_5206.ts   切片
+http://<路由器IP>:8090/1.m3u8       单台，按 service id 命名
+http://<路由器IP>:8090/1_5206.ts    切片
+
+# 多实例：加 /<段名>/ 前缀，一个 8090 服务所有实例
+http://<路由器IP>:8090/card0/playlist.m3u8
+http://<路由器IP>:8090/card1/1.m3u8
+http://<路由器IP>:8090/card1/1_5206.ts
 ```
+
+前缀分发靠 `/etc/init.d/mumudvb` 每次启动写出的实例表
+`/var/etc/mumudvb/instances`（每行 `<段名> TAB <目录> TAB <端口>`），CGI 按
+第一段路径查目录。master playlist 里的子列表写的是相对名，浏览器相对当前
+URL 解析，所以 `/card0/playlist.m3u8` 里的 `1.m3u8` 自然落到
+`/card0/1.m3u8`，不需要改写列表内容。
+
+`/instances.json` 是给落地页用的实例清单（只含段名和端口，不含其他 UCI 内容）。
 
 #### 为什么要绕一层 CGI，不能直接静态服务
 
@@ -332,3 +381,6 @@ uci commit uhttpd && /etc/init.d/uhttpd restart
 | 界面还是英文 | 没装 `luci-i18n-mumudvb-zh-cn` |
 | 提示 `ln: ... autoreconf` 失败 | 宿主机缺 autoconf/automake |
 | 想用 CAM/SCAM 解扰 | 本包已 `--disable-cam-support/--disable-scam-support`：OpenWrt 源里没有 libdvben50221/libdvbcsa，需要自己再加包 |
+| 多实例时第二路的 `4242/bysid/N` 打不开、但日志没有报错 | 两个实例都用了 4242。`mumudvb.c:1285` 不检查 bind 返回值，进程照跑只是单播失效。用 `port_http='4242 + %card*10'` 或各段写死不同端口；LuCI 设置页会红字提示 |
+| 多实例时 `playlist.m3u8` 忽大忽小、频道列表来回跳 | 两个实例写同一个 `hls_storage_dir`。每个实例给一个子目录，然后按 `/card0/`、`/card1/` 前缀访问 |
+| `/card0/1.m3u8` 404 但 `/1.m3u8` 正常 | `/var/etc/mumudvb/instances` 里没有 `card0`：这个实例没开 `hls`，或者服务还没重启过（表是每次 start 时写的） |
