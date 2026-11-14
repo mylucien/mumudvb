@@ -294,6 +294,19 @@ return view.extend({
 		o.default = '1';
 		o.rmempty = false;
 
+		/*
+		 * 输入源。mumudvb 内部按 read_file_path > source_addr > DVB 卡 的顺序
+		 * 挑输入，这里显式选类型，gen_config 只生成对应那一组参数。
+		 */
+		o = s.option(form.ListValue, 'src_type', _('Input source'));
+		o.value('dvb', _('DVB card'));
+		o.value('udp', _('UDP (raw TS)'));
+		o.value('rtp', _('RTP (MPEG-TS over RTP)'));
+		o.value('http', _('HTTP/HTTPS'));
+		o.value('file', _('File or fifo'));
+		o.default = 'dvb';
+		o.rmempty = false;
+
 		o = s.option(form.ListValue, 'delivery_system', _('Delivery system'));
 		o.value('DVBT', _('DVB-T (terrestrial)'));
 		o.value('DVBT2', _('DVB-T2 (terrestrial)'));
@@ -302,25 +315,62 @@ return view.extend({
 		o.value('DVBS2', _('DVB-S2 (satellite)'));
 		o.value('ATSC', _('ATSC (North America)'));
 		o.default = 'DVBT';
+		o.depends('src_type', 'dvb');
 
 		o = s.option(form.Value, 'freq', _('Frequency'),
 			_('Terrestrial/cable: MHz (474) or Hz (474000000). Satellite: MHz (11987).'));
 		o.placeholder = '474';
 		o.datatype = 'string';
 		o.rmempty = false;
+		o.depends('src_type', 'dvb');
 
 		/* --- 模态框里的详细参数 --- */
+		/* --- 输入源参数（按 src_type 显隐） --- */
+
+		o = s.option(form.Value, 'source_addr', _('Source address'),
+			_('Multicast group is joined automatically; 0.0.0.0 listens on all IPv4 addresses, :: for IPv6.'));
+		o.placeholder = '239.1.2.3';
+		o.datatype = 'string';
+		o.depends('src_type', 'udp');
+		o.depends('src_type', 'rtp');
+		o.modalonly = true;
+
+		o = s.option(form.Value, 'source_port', _('Source port'));
+		o.placeholder = '5000';
+		o.datatype = 'port';
+		o.depends('src_type', 'udp');
+		o.depends('src_type', 'rtp');
+		o.modalonly = true;
+
+		o = s.option(form.Value, 'source_url', _('Source URL'),
+			_('Must be a raw MPEG-TS stream, not HLS/m3u8.'));
+		o.placeholder = 'http://example.com/stream.ts';
+		o.datatype = 'string';
+		o.depends('src_type', 'http');
+		o.modalonly = true;
+
+		o = s.option(form.Value, 'source_file', _('Source file'),
+			_('Absolute path to a .ts file or an existing fifo.'));
+		o.placeholder = '/tmp/test.ts';
+		o.datatype = 'string';
+		o.depends('src_type', 'file');
+		o.modalonly = true;
+
+		/* --- DVB 参数 --- */
+
 		o = s.option(form.Value, 'card', _('Adapter index'),
 			_('Corresponds to /dev/dvb/adapterN.'));
 		o.default = '0';
 		o.datatype = 'uinteger';
 		o.modalonly = true;
+		o.depends('src_type', 'dvb');
 
 		o = s.option(form.Value, 'tuner', _('Frontend index'),
 			_('Only needed for cards with more than one frontend.'));
 		o.default = '0';
 		o.datatype = 'uinteger';
 		o.modalonly = true;
+		o.depends('src_type', 'dvb');
 
 		o = s.option(form.ListValue, 'autoconfiguration', _('Autoconfiguration'),
 			_('"full" discovers every service of the transponder and follows PID changes.'));
@@ -351,8 +401,8 @@ return view.extend({
 		o.value('5MHz', '5 MHz');
 		o.value('10MHz', '10 MHz');
 		o.default = '8MHz';
-		o.depends('delivery_system', 'DVBT');
-		o.depends('delivery_system', 'DVBT2');
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBT' });
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBT2' });
 		o.modalonly = true;
 
 		o = s.option(form.ListValue, 'trans_mode', _('Transmission mode'));
@@ -362,8 +412,8 @@ return view.extend({
 		o.value('4k', '4k');
 		o.value('16k', '16k');
 		o.value('32k', '32k');
-		o.depends('delivery_system', 'DVBT');
-		o.depends('delivery_system', 'DVBT2');
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBT' });
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBT2' });
 		o.modalonly = true;
 
 		o = s.option(form.ListValue, 'guardinterval', _('Guard interval'));
@@ -372,17 +422,17 @@ return view.extend({
 		o.value('1/16', '1/16');
 		o.value('1/8', '1/8');
 		o.value('1/4', '1/4');
-		o.depends('delivery_system', 'DVBT');
-		o.depends('delivery_system', 'DVBT2');
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBT' });
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBT2' });
 		o.modalonly = true;
 
 		/* 有线 / 卫星共用 */
 		o = s.option(form.Value, 'srate', _('Symbol rate'),
 			_('Cable and satellite only, in kSym/s (e.g. 6875 or 27500).'));
 		o.datatype = 'uinteger';
-		o.depends('delivery_system', 'DVBC_ANNEX_AC');
-		o.depends('delivery_system', 'DVBS');
-		o.depends('delivery_system', 'DVBS2');
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBC_ANNEX_AC' });
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS' });
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS2' });
 		o.modalonly = true;
 
 		o = s.option(form.ListValue, 'modulation', _('Modulation'));
@@ -392,8 +442,8 @@ return view.extend({
 		o.value('QAMAUTO', _('QAM auto'));
 		o.value('QPSK', 'QPSK');
 		o.value('8PSK', '8PSK');
-		o.depends('delivery_system', 'DVBC_ANNEX_AC');
-		o.depends('delivery_system', 'DVBS2');
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBC_ANNEX_AC' });
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS2' });
 		o.modalonly = true;
 
 		/* 卫星 */
@@ -402,36 +452,36 @@ return view.extend({
 		o.value('v', _('vertical'));
 		o.value('l', _('left circular'));
 		o.value('r', _('right circular'));
-		o.depends('delivery_system', 'DVBS');
-		o.depends('delivery_system', 'DVBS2');
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS' });
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS2' });
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'sat_number', _('DiSEqC satellite number'),
 			_('0 = no DiSEqC, 1..4 = Position/Option A..B'));
 		o.datatype = 'range(0,4)';
-		o.depends('delivery_system', 'DVBS');
-		o.depends('delivery_system', 'DVBS2');
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS' });
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS2' });
 		o.modalonly = true;
 
 		o = s.option(form.ListValue, 'lnb_type', _('LNB type'));
 		o.value('universal', _('universal (9750/10600)'));
 		o.value('standard', _('standard (single LO)'));
-		o.depends('delivery_system', 'DVBS');
-		o.depends('delivery_system', 'DVBS2');
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS' });
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS2' });
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'lnb_lof_low', _('LNB low LO'),
 			_('MHz, universal LNB only, default 9750.'));
 		o.datatype = 'uinteger';
-		o.depends('delivery_system', 'DVBS');
-		o.depends('delivery_system', 'DVBS2');
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS' });
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS2' });
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'lnb_lof_high', _('LNB high LO'),
 			_('MHz, universal LNB only, default 10600.'));
 		o.datatype = 'uinteger';
-		o.depends('delivery_system', 'DVBS');
-		o.depends('delivery_system', 'DVBS2');
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS' });
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS2' });
 		o.modalonly = true;
 
 		o = s.option(form.ListValue, 'switch_type', _('Switch type'));
@@ -439,15 +489,15 @@ return view.extend({
 		o.value('U', _('Uncommitted'));
 		o.value('B', _('Both'));
 		o.value('N', _('Unicable'));
-		o.depends('delivery_system', 'DVBS');
-		o.depends('delivery_system', 'DVBS2');
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS' });
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS2' });
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'switch_input', _('Switch input'),
 			_('0..31, overrides the DiSEqC satellite number.'));
 		o.datatype = 'range(0,31)';
-		o.depends('delivery_system', 'DVBS');
-		o.depends('delivery_system', 'DVBS2');
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS' });
+		o.depends({ 'src_type': 'dvb', 'delivery_system': 'DVBS2' });
 		o.modalonly = true;
 
 		/* 网络输出 */

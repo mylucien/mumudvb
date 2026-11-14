@@ -1,0 +1,66 @@
+--- a/src/tune.h
++++ b/src/tune.h
+@@ -221,6 +221,8 @@
+   /* If we read from a UDP/multicast source */
+   char source_addr[64];
+   unsigned short source_port;
++  /** 1 = the source_addr datagrams carry MPEG-TS over RTP (RFC 2250) */
++  int source_rtp;
+ #if ISDBT
+   //ISDB T
+   /** ISDBT */
+--- a/src/tune.c
++++ b/src/tune.c
+@@ -734,6 +734,12 @@
+ 	{
+ 		substring = strtok(NULL, CONFIG_FILE_SEPARATOR);
+ 		tuneparams->source_port = atoi(substring);
++	}
++	else if (!strcmp(substring, "source_proto"))
++	{
++		/* rtp = MPEG-TS over RTP; anything else = raw TS inside UDP */
++		substring = strtok(NULL, CONFIG_FILE_SEPARATOR);
++		tuneparams->source_rtp = (substring && !strcmp(substring, "rtp"));
+ 	}
+ 	else if (!strcmp (substring, "isdbt_layer"))
+ 	{
+--- a/src/mumudvb.c
++++ b/src/mumudvb.c
+@@ -1475,6 +1475,37 @@
+ 				int len = TS_PACKET_SIZE * card_buffer.dvr_buffer_size;
+ 
+ 				card_buffer.bytes_read = recvfrom(fds.fd_source, card_buffer.reading_buffer, len, 0, NULL, NULL);
++
++				/*
++				 * MPEG-TS over RTP (RFC 2250): the datagram begins with an RTP
++				 * header, so the payload must be moved to the front of the
++				 * buffer before the TS parser sees it.
++				 *
++				 * The header is not a fixed 12 bytes: add 4 bytes per CSRC, and
++				 * another 4 + 4*extlen when the extension bit (X) is set.
++				 */
++				if (tune_p.source_rtp && card_buffer.bytes_read > 12) {
++					unsigned char *rtp = card_buffer.reading_buffer;
++
++					/* 0xc0 == 0x80 -> RTP version 2. If it does not look like
++					 * RTP the config is wrong; leave the payload untouched. */
++					if ((rtp[0] & 0xc0) == 0x80) {
++						int hdr = 12 + 4 * (rtp[0] & 0x0f);
++
++						if ((rtp[0] & 0x10) && (hdr + 4) <= card_buffer.bytes_read)
++							hdr += 4 + 4 * ((rtp[hdr + 2] << 8) | rtp[hdr + 3]);
++
++						if (hdr < card_buffer.bytes_read) {
++							card_buffer.bytes_read -= hdr;
++							memmove(rtp, rtp + hdr, card_buffer.bytes_read);
++							/* drop a trailing partial TS packet */
++							card_buffer.bytes_read -= card_buffer.bytes_read % TS_PACKET_SIZE;
++						}
++						else {
++							card_buffer.bytes_read = 0;
++						}
++					}
++				}
+ 			} else {
+ 				if ((card_buffer.bytes_read = card_read(fds.fd_dvr, card_buffer.reading_buffer, &card_buffer)) == 0)
+ 					continue;

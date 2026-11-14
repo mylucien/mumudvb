@@ -13,7 +13,7 @@ PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/braice/MuMuDVB.git
 PKG_SOURCE_VERSION:=ce2db87f2341b73e639d3248de7a841339d91716
 PKG_SOURCE_DATE:=2026-09-13
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 # 故意不写 PKG_VERSION，原因有两个：
 #
@@ -54,7 +54,10 @@ define Package/mumudvb
   # 4242 端口只提供 /bysid/ 和 /playlist.m3u，不提供 .m3u8/.ts（源码里没有
   # 这条路由）。uhttpd 在 OpenWrt 里本来就在（luci-base 依赖它），这里显式
   # 声明，避免裁剪过的固件装了 mumudvb 却发现 HLS 访问不到。
-  DEPENDS:=+uhttpd
+  #
+  # uclient-fetch 是 http 输入方案的最低要求（wrapper 会优先用 curl，没有就
+  # 退到 uclient-fetch / wget）。它很轻，不想要 http 输入也可以忽略。
+  DEPENDS:=+uhttpd +uclient-fetch
 endef
 
 define Package/mumudvb/description
@@ -84,6 +87,8 @@ endef
 define Package/mumudvb/install
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/mumudvb $(1)/usr/bin/mumudvb
+	# HTTP 输入的 fifo 拉流包装器
+	$(INSTALL_BIN) ./files/mumudvb-httpfeed.sh $(1)/usr/bin/mumudvb-httpfeed.sh
 
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/mumudvb.config $(1)/etc/config/mumudvb

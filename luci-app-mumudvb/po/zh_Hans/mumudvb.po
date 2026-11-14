@@ -145,6 +145,24 @@ msgstr "调谐器设置"
 msgid "Enabled"
 msgstr "启用"
 
+msgid "Input source"
+msgstr "输入源"
+
+msgid "DVB card"
+msgstr "DVB 卡"
+
+msgid "UDP (raw TS)"
+msgstr "UDP（裸 TS）"
+
+msgid "RTP (MPEG-TS over RTP)"
+msgstr "RTP（MPEG-TS over RTP）"
+
+msgid "HTTP/HTTPS"
+msgstr "HTTP/HTTPS"
+
+msgid "File or fifo"
+msgstr "文件或 fifo"
+
 msgid "Delivery system"
 msgstr "传输标准"
 
@@ -171,6 +189,27 @@ msgstr "频率"
 
 msgid "Terrestrial/cable: MHz (474) or Hz (474000000). Satellite: MHz (11987)."
 msgstr "地面/有线：MHz（474）或 Hz（474000000）；卫星：MHz（11987）。"
+
+msgid "Source address"
+msgstr "源地址"
+
+msgid "Multicast group is joined automatically; 0.0.0.0 listens on all IPv4 addresses, :: for IPv6."
+msgstr "组播地址会自动加入；0.0.0.0 监听所有 IPv4 地址，:: 监听 IPv6。"
+
+msgid "Source port"
+msgstr "源端口"
+
+msgid "Source URL"
+msgstr "源 URL"
+
+msgid "Must be a raw MPEG-TS stream, not HLS/m3u8."
+msgstr "必须是直接输出 TS 的地址，不能是 HLS/m3u8。"
+
+msgid "Source file"
+msgstr "源文件"
+
+msgid "Absolute path to a .ts file or an existing fifo."
+msgstr ".ts 文件或已存在 fifo 的绝对路径。"
 
 msgid "Adapter index"
 msgstr "适配器序号"

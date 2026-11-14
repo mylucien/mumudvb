@@ -121,6 +121,15 @@ config tuner 'card0'
 空的 `AC_CONFIG_MACRO_DIR([m4])`，以及 `AC_INIT` 里用 `git rev-parse HEAD` 拼版本号
 （git 导出的源码树里没有 `.git`，会失败）。
 
+### 5. `200-rtp-input.patch` 做了什么
+
+给接收分支加 RTP 头剥离，新增配置项 `source_proto`（`rtp` = 剥，其它/缺省 = 不剥）。
+改动三处：`tune.h` 加一个 `int source_rtp` 字段、`tune.c` 加解析分支、
+`mumudvb.c` 的 `recvfrom` 之后按 `CC`/`X` 位算头长并 `memmove`。
+
+剥头逻辑用七种输入单独跑过（标准 12 字节头、CC=2、X 扩展、裸 TS 误配、
+不配 rtp、尾部半包、只有头没载荷），都能还原出完整的 188 字节对齐 TS。
+
 ## 五、版本
 
 固定在上游 `mumudvb2` 分支 commit `ce2db87f23`（2026-09-13）。
@@ -169,6 +178,74 @@ cat /var/etc/mumudvb/card0.conf
 # 组播（默认 autoconf_ip4=239.100.%card.%number，端口 1234）
 # VLC 打开 udp://@239.100.0.1:1234
 ```
+
+### 输入源：DVB 卡 / UDP / RTP / HTTP / 文件
+
+`src_type` 五选一，只生成对应那一组配置，其它组的参数会被忽略。
+
+| `src_type` | 额外参数 | 说明 |
+|---|---|---|
+| `dvb` | `card` `tuner` `delivery_system` `freq` `bandwidth` … | 默认，从 DVB 前端调谐 |
+| `udp` | `source_addr` `source_port` | UDP 里的裸 TS。组播地址会自动 join；单播填 `0.0.0.0`（IPv4）或 `::`（IPv6） |
+| `rtp` | 同上 | MPEG-TS over RTP（RFC 2250），先把 RTP 头剥掉再交给 TS 解析 |
+| `http` | `source_url` | 由 curl 拉流写进 fifo（见下） |
+| `file` | `source_file` | 本地 `.ts` 文件或已存在的 fifo |
+
+```sh
+# UDP 组播
+uci set mumudvb.card0.src_type='udp'
+uci set mumudvb.card0.source_addr='239.1.2.3'
+uci set mumudvb.card0.source_port='5000'
+
+# RTP
+uci set mumudvb.card0.src_type='rtp'
+uci set mumudvb.card0.source_addr='0.0.0.0'
+uci set mumudvb.card0.source_port='5000'
+
+# HTTP（必须直接吐 TS，不是 HLS/m3u8）
+uci set mumudvb.card0.src_type='http'
+uci set mumudvb.card0.source_url='http://example.com/stream.ts'
+
+# 文件 / fifo
+uci set mumudvb.card0.src_type='file'
+uci set mumudvb.card0.source_file='/tmp/test.ts'
+
+uci commit mumudvb && /etc/init.d/mumudvb restart
+```
+
+非 `dvb` 模式下不用填 `freq`，也不会写进配置文件（mumudvb 按
+`read_file_path` > `source_addr` > DVB 卡的顺序挑输入）。
+
+#### RTP 是靠补丁实现的
+
+上游只收**裸 TS**（`recvfrom` 拿到什么就当 TS 解析），RTP 头留着会让同步字节
+错位。`patches/200-rtp-input.patch` 在 `mumudvb.c` 的接收分支里加了剥头：
+按 `CC` 数和 `X` 扩展位算出真实头长，`memmove` 到缓冲区开头，再丢掉不足一个
+188 字节包的尾巴。新增配置项 `source_proto=rtp`（UCI 侧就是 `src_type=rtp`）。
+
+如果配了 `rtp` 但流其实是裸 TS，补丁会检查首字节不是 RTP v2（`0x80`）就
+原样放行，不会把数据切坏。
+
+#### HTTP 是 fifo + curl 兜出来的
+
+mumudvb 源码里没有任何 http client，只能绕：
+
+```
+curl/uclient-fetch/wget  --输出-->  /var/run/mumudvb/<段名>.fifo  -->  mumudvb 的 read_file_path
+```
+
+`/usr/bin/mumudvb-httpfeed.sh` 负责建 fifo、拉流、转发信号。它必须存在的原因：
+mumudvb 读 fifo 时如果写端全关，`read()` 返回 0，它会当成"这轮没数据"继续
+循环 —— **CPU 会 100% 空转**。所以拉流进程一挂，wrapper 就把 mumudvb 一起停掉，
+交给 procd 整体重启。
+
+客户端按 `curl` → `uclient-fetch` → `wget` 的顺序自动挑。优先 curl 是因为它有
+`--speed-limit/--speed-time`，能识别"连着但没数据"的半死流（30 秒低于 1 B/s 就断）。
+`uclient-fetch` 由包依赖保证存在，`curl` 想要更好的重连可以自己装。
+
+**只支持直接输出 TS 的 HTTP 地址**。`http://.../index.m3u8` 这种是 HLS，
+mumudvb 不会去解析播放列表，会得到一堆乱码 —— 那种情况用别的工具先转成
+裸 TS 或 UDP。
 
 ### HLS
 
