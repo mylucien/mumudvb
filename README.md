@@ -423,3 +423,50 @@ uci commit uhttpd && /etc/init.d/uhttpd restart
 | 多实例时第二路的 `4242/bysid/N` 打不开、但日志没有报错 | 两个实例都用了 4242。`mumudvb.c:1285` 不检查 bind 返回值，进程照跑只是单播失效。用 `port_http='4242 + %card*10'` 或各段写死不同端口；LuCI 设置页会红字提示 |
 | 多实例时 `playlist.m3u8` 忽大忽小、频道列表来回跳 | 两个实例写同一个 `hls_storage_dir`。每个实例给一个子目录，然后按 `/card0/`、`/card1/` 前缀访问 |
 | `/card0/1.m3u8` 404 但 `/1.m3u8` 正常 | `/var/etc/mumudvb/instances` 里没有 `card0`：这个实例没开 `hls`，或者服务还没重启过（表是每次 start 时写的） |
+
+## 八、用 GitHub Actions 编译
+
+不想在本地装工具链的话，仓库里带了一个只编这两个包的 workflow：
+`.github/workflows/build-packages.yml`。
+
+**触发方式**
+
+- 仓库页面 Actions → Build packages → Run workflow（可改源码仓库 / 分支 / 目标配置）
+- 或者改 `mumudvb/**`、`luci-app-mumudvb/**` 后推送，自动跑
+
+**它做什么**
+
+```
+clone pbs05/ponwrt（默认 master）
+  → 把本仓库作为 src-link feed 加进去
+  → kconfig.pl 合并 configs/<target>.config + configs/release.config
+  → make tools/install + toolchain/install
+  → make package/mumudvb/compile + package/luci-app-mumudvb/compile
+  → 三个 apk 上传成 artifact
+```
+
+用源码本身而不是官方 SDK，是为了 ABI 和依赖版本跟设备完全一致 ——
+`apk add` 时不会因为 libc 版本或 abi 对不上被拒。
+
+**耗时**
+
+- 首次约 40 分钟（工具链占 30 分钟左右）
+- 之后 3~5 分钟：`staging_dir/toolchain-*` 和 `build_dir/host` 走
+  `actions/cache`，key 带源码 commit，PonWrt 更新后自动重建，命中时跳过工具链
+
+**装到设备**
+
+```sh
+# artifact 里三个包，一起装（本地文件要 --allow-untrusted，因为没走官方签名）
+apk add --allow-untrusted \
+    mumudvb-*.apk luci-app-mumudvb-*.apk luci-i18n-mumudvb-zh-cn-*.apk
+```
+
+**两个实测发现**
+
+- `luci.mk` 会用 uglify 压缩 `htdocs` 里的 JS（本包 34214 → 23845 字节）。
+  所以设备上 `/www/luci-static/resources/view/mumudvb.js` 比源码小是正常的。
+- 包安装时，如果 `/etc/config/mumudvb` 已经存在且内容不同，apk 会保留现有文件，
+  把包里的存成 `mumudvb.apk-new`。想用包里的默认配置就
+  `mv /etc/config/mumudvb.apk-new /etc/config/mumudvb`。
+
