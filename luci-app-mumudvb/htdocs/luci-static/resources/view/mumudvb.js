@@ -234,6 +234,27 @@ function applyFixes(list, issues) {
 	var nextPort = 4242;
 	var seenPort = {}, seenDir = {};
 
+	/*
+	 * 目录冲突时统一落到 <基准目录>/<段名>。
+	 * 基准目录取第一个 HLS 实例目录的父级：
+	 *   "/tmp/hls/card0" + 段名 card0  ->  "/tmp/hls"
+	 *   "/tmp/hls"                      ->  "/tmp/hls"
+	 * 直接用 <原目录>/<段名> 会得到 "/tmp/hls/card0/card1" 这种没必要的嵌套。
+	 */
+	var baseDir = '';
+	if (kinds.dir) {
+		var firstHls = list.filter(function (x) { return x.enabled && x.hls; })[0];
+
+		if (firstHls) {
+			var d = String(firstHls.dir).replace(/\/+$/, '');
+			var seg = firstHls.cfg;
+
+			baseDir = (d === seg || d.slice(-(seg.length + 1)) === '/' + seg)
+				? (d.slice(0, -(seg.length + 1)) || '/')
+				: d;
+		}
+	}
+
 	list.forEach(function (it) {
 		if (!it.enabled)
 			return;
@@ -257,8 +278,8 @@ function applyFixes(list, issues) {
 		if (kinds.dir && it.hls) {
 			var dir = it.dir;
 
-			if (seenDir[dir])
-				dir = dir.replace(/\/+$/, '') + '/' + it.cfg;
+			if (seenDir[dir] && baseDir)
+				dir = baseDir.replace(/\/+$/, '') + '/' + it.cfg;
 
 			if (dir !== it.dir) {
 				uci.set('mumudvb', it.cfg, 'hls_storage_dir', dir);

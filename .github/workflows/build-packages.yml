@@ -3,6 +3,10 @@ name: Build packages
 # 只编译 mumudvb + luci-app-mumudvb，产出可安装的 apk。
 # 用 PonWrt 源码本身（不是官方 SDK），保证 ABI / 依赖版本和设备完全一致。
 #
+# 加速：缓存 staging_dir/toolchain-* 和 build_dir/host。
+#   首次约 40 分钟；之后命中缓存时工具链直接跳过，3~5 分钟出包。
+#   缓存 key 带源码 commit，PonWrt 更新后自动重建。
+#
 # 手动触发：Actions -> Build packages -> Run workflow
 on:
   workflow_dispatch:
@@ -66,12 +70,15 @@ jobs:
             uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
 
       - name: 克隆源码
+        id: src
         run: |
           set -e
           git clone --depth 1 -b "${{ inputs.source_ref || 'master' }}" \
             "${{ inputs.source_repo || 'https://github.com/pbs05/ponwrt.git' }}" openwrt
           cd openwrt
-          echo "HEAD: $(git rev-parse --short=8 HEAD)"
+          REV=$(git rev-parse --short=8 HEAD)
+          echo "rev=$REV" >> "$GITHUB_OUTPUT"
+          echo "HEAD: $REV"
           du -sh . | tail -1
 
       - name: 把本仓库加成 feed
@@ -106,20 +113,53 @@ jobs:
           echo "--- 插件 ---"
           grep -E '^CONFIG_PACKAGE_(mumudvb|luci-app-mumudvb|luci-i18n-mumudvb)' .config
 
+      # 工具链和 host 工具是纯本地编译产物，只跟源码版本 + 目标配置有关，
+      # 和我们要编哪个包无关，所以可以跨 run 复用。
+      # 注意：staging_dir/toolchain-* 里有绝对路径，只能是本仓库自己的缓存
+      # （runner 上的路径是 /home/runner/work/<repo>/<repo>/openwrt）。
+      - name: 恢复工具链缓存
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            openwrt/staging_dir/toolchain-*
+            openwrt/staging_dir/host
+            openwrt/staging_dir/hostpkg
+            openwrt/build_dir/host
+            openwrt/build_dir/hostpkg
+          key: toolchain-${{ inputs.device_config || 'an7581' }}-${{ steps.src.outputs.rev }}
+          restore-keys: |
+            toolchain-${{ inputs.device_config || 'an7581' }}-
+
+      - name: 工具链状态
+        run: |
+          if [ "${{ steps.tc-cache.outputs.cache-hit }}" = "true" ]; then
+            echo "命中缓存（${{ steps.src.outputs.rev }}），跳过工具链编译"
+            ls openwrt/staging_dir/ | head -5
+          else
+            echo "没有缓存，需要完整编译工具链（约 30~40 分钟）"
+          fi
+
       - name: 缓存下载的源码包
         uses: actions/cache@v4
         with:
           path: openwrt/dl
-          key: mumudvb-dl-${{ inputs.device_config || 'an7581' }}-${{ hashFiles('feed/mumudvb/Makefile') }}
+          key: dl-${{ inputs.device_config || 'an7581' }}-${{ hashFiles('feed/mumudvb/Makefile') }}
           restore-keys: |
-            mumudvb-dl-${{ inputs.device_config || 'an7581' }}-
-            ponwrt-dl-${{ inputs.device_config || 'an7581' }}-
+            dl-${{ inputs.device_config || 'an7581' }}-
 
       - name: 编译工具链
+        if: steps.tc-cache.outputs.cache-hit != 'true'
         run: |
           cd openwrt
           make tools/install -j"$(nproc)" 2>&1 | tail -20
           make toolchain/install -j"$(nproc)" 2>&1 | tail -20
+
+      - name: 确认工具链可用
+        run: |
+          cd openwrt
+          ls -d staging_dir/toolchain-* || { echo "staging_dir 里没有 toolchain"; exit 1; }
+          ls staging_dir/toolchain-*/bin/*-gcc | head -2
 
       - name: 编译 mumudvb
         run: |
