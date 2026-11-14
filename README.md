@@ -282,6 +282,45 @@ mumudvb 读 fifo 时如果写端全关，`read()` 返回 0，它会当成"这轮
 mumudvb 不会去解析播放列表，会得到一堆乱码 —— 那种情况用别的工具先转成
 裸 TS 或 UDP。
 
+### 每路独立控制三种输出
+
+组播、HTTP 单播、HLS 三条输出**都是按 tuner 段独立的**，每一路可以各开各的。
+三个开关都在 tuner 的详细设置里，也可以直接改 UCI：
+
+| 输出 | 关掉的写法 | 默认 |
+|---|---|---|
+| 组播 IPv4 | `multicast_ipv4='0'` | **开** |
+| 组播 IPv6 | `multicast_ipv6='0'`（本来默认就是关） | 关 |
+| HTTP 单播 | `unicast='0'` | 关 |
+| HLS | `hls='0'` | 关 |
+
+**组播要两个一起关**。mumudvb 的 `multi_p.multicast` 恒为 1（源码里没有对应的
+配置项），真正决定要不要建组播 socket 的是 `mumudvb_channels.c:400` 的
+`multi_p->multicast && multi_p->multicast_ipv4`，所以 `multicast_ipv4=0` 就够了，
+`multicast_ipv6` 默认就是 0 —— 但两个都显式写上更清楚，也免得以后改默认值。
+
+几个典型组合：
+
+```sh
+# 第一路：只发组播（老式机顶盒用），不要单播和 HLS
+uci set mumudvb.card0.multicast_ipv4='1'
+uci set mumudvb.card0.unicast='0'
+uci set mumudvb.card0.hls='0'
+
+# 第二路：只给手机/浏览器，HLS + 单播，不发组播
+uci set mumudvb.card1.multicast_ipv4='0'
+uci set mumudvb.card1.multicast_ipv6='0'
+uci set mumudvb.card1.unicast='1'
+uci set mumudvb.card1.hls='1'
+```
+
+关掉组播后，`autoconf_ip4`、组播端口、TTL、RTP 头、SAP 这些字段在界面上会自动
+隐藏 —— 没意义了。**设置页的「输出地址」卡片里，关闭的那一路会显示「未启用」**，
+「频道与链接」表里对应的列也会写「已关闭」，一眼能看出某一路到底在往哪儿发。
+
+> `autoconfiguration=full` 和 `autoconf_ip4` 只影响**组播地址的生成**，关掉组播
+> 不影响频道发现，也不影响单播和 HLS。
+
 ### HLS
 
 mumudvb 的 4242 端口**不提供** `.m3u8` / `.ts`（源码里没有这条路由），HLS

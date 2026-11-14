@@ -182,10 +182,13 @@ function tunerInfo(t) {
 		port: unicast ? evalPort(uci.get('mumudvb', cfg, 'port_http'), card, tuner) : null,
 		hls: hls,
 		dir: hls ? (uci.get('mumudvb', cfg, 'hls_storage_dir') || '/tmp/hls') : null,
-		/* %number 是每个频道的编号，冲突与否只看前缀，所以保留原样 */
-		net: (uci.get('mumudvb', cfg, 'autoconf_ip4') || '239.100.%card.%number')
-			.replace(/%card/g, card)
-			.replace(/%server/g, '0')
+		/* %number 是每个频道的编号，冲突与否只看前缀，所以保留原样。
+		   组播关掉的实例不参与这项比较，否则会误报。 */
+		net: mcastOn(cfg)
+			? (uci.get('mumudvb', cfg, 'autoconf_ip4') || '239.100.%card.%number')
+				.replace(/%card/g, card)
+				.replace(/%server/g, '0')
+			: null
 	};
 }
 
@@ -211,10 +214,12 @@ function findConflicts(list) {
 				dirs[it.dir] = it.label;
 		}
 
-		if (nets[it.net] != null)
-			issues.push({ kind: 'net', value: it.net, a: nets[it.net], b: it.label });
-		else
-			nets[it.net] = it.label;
+		if (it.net) {
+			if (nets[it.net] != null)
+				issues.push({ kind: 'net', value: it.net, a: nets[it.net], b: it.label });
+			else
+				nets[it.net] = it.label;
+		}
 	});
 
 	return issues;
@@ -343,32 +348,50 @@ function sectionConflicts(tuners) {
 	return sec;
 }
 
+/* 组播是否开启。
+ * UCI 里没写这两项时按 mumudvb 的内置默认：IPv4 开、IPv6 关（multicast.c:45），
+ * 所以不能直接 isOn(undefined)，那会误判成"关闭"。 */
+function mcastOn(cfg) {
+	var v4 = uci.get('mumudvb', cfg, 'multicast_ipv4');
+	var v6 = uci.get('mumudvb', cfg, 'multicast_ipv6');
+
+	if (v4 === undefined || v4 === null)
+		v4 = '1';
+
+	return isOn(v4) || isOn(v6);
+}
+
 /*
- * 「输出地址」卡片：三个总入口，纯静态推算，不等服务起来。
+ * 「输出地址」卡片：三种输出各一行，纯静态推算，不等服务起来。
+ * 每个启用的 tuner 一块，因为单播端口、HLS 目录、组播模板都是按段独立的。
  *
  * 刻意不用 cbi-section-node 装这一块：部分主题里它是
  * display:flex; flex-direction:column（argon），子元素会被 stretch 拉满整行。
  */
-function sectionLinks(tuner) {
-	var sec = E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('Output addresses')) ]);
-
-	if (!tuner) {
-		sec.appendChild(E('p', { 'class': 'cbi-value-description' }, _('Add a tuner first.')));
-		return sec;
-	}
-
+function linksBlock(tuner) {
 	var cfg = tuner['.name'];
 	/* 端口可能是 "4242 + %card*10" 这种表达式，必须求值后再拼 URL，
 	   否则链接里会原样带出 %card */
 	var uport = httpPortOf(cfg);
-	var uOn = uci.get('mumudvb', cfg, 'unicast') === '1';
-	var hOn = uci.get('mumudvb', cfg, 'hls') === '1';
+	var uOn = isOn(uci.get('mumudvb', cfg, 'unicast'));
+	var hOn = isOn(uci.get('mumudvb', cfg, 'hls'));
+	var mOn = mcastOn(cfg);
 
-	function line(kind, desc, url, enabled, note) {
+	var maddr = 'udp://@' +
+		(uci.get('mumudvb', cfg, 'autoconf_ip4') || '239.100.%card.%number') + ':' +
+		(uci.get('mumudvb', cfg, 'common_port') || '1234');
+
+	function line(kind, desc, url, enabled, noLink) {
 		var td = E('td', { 'class': 'td' });
 
 		if (enabled) {
-			td.appendChild(E('a', { 'href': url, 'target': '_blank', 'rel': 'noopener' }, url));
+			/* 组播地址里带 %card / %number 模板，塞进 href 会被当成百分号编码，
+			   所以只给文本，复制按钮照旧 */
+			if (noLink)
+				td.appendChild(E('code', { 'style': 'font-size:12px' }, url));
+			else
+				td.appendChild(E('a', { 'href': url, 'target': '_blank', 'rel': 'noopener' }, url));
+
 			td.appendChild(E('button', {
 				'type': 'button',
 				'class': 'btn cbi-button',
@@ -383,7 +406,7 @@ function sectionLinks(tuner) {
 		else {
 			td.appendChild(E('span', { 'style': 'opacity:.55' }, url));
 			td.appendChild(E('span', { 'style': 'opacity:.55;margin-inline-start:.5rem' },
-				note || _('not enabled')));
+				_('not enabled')));
 		}
 
 		return E('tr', { 'class': 'tr' }, [
@@ -393,51 +416,81 @@ function sectionLinks(tuner) {
 		]);
 	}
 
-	var tbl = E('table', { 'class': 'table' }, [
+	return E('table', { 'class': 'table' }, [
 		E('tr', { 'class': 'tr table-titles' }, [
 			E('th', { 'class': 'th' }, _('Type')),
 			E('th', { 'class': 'th' }, _('What it is')),
 			E('th', { 'class': 'th' }, _('Address'))
 		]),
+		line(_('Multicast'), _('One group per channel, built from the address template in this tuner.'),
+			maddr, mOn, true),
 		line(_('HTTP unicast'), _('Raw TS per channel, lowest latency, no disk use.'),
 			urlFor(uport, '/playlist.m3u'), uOn),
 		line(_('HLS'), _('Segment based, works in browsers; served by the gateway on port %s.').format(HLS_PORT) + ' ' +
 			_('iOS Safari may refuse streams whose audio is AC3 — use the HTTP unicast URL there instead.'),
 			urlFor(HLS_PORT, '/' + cfg + '/playlist.m3u8'), hOn)
 	]);
+}
 
-	sec.appendChild(tbl);
+function sectionLinks(tuners) {
+	var sec = E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('Output addresses')) ]);
+
+	if (!tuners || !tuners.length) {
+		sec.appendChild(E('p', { 'class': 'cbi-value-description' }, _('Add a tuner first.')));
+		return sec;
+	}
+
+	tuners.forEach(function (t) {
+		if (tuners.length > 1)
+			sec.appendChild(E('h4', { 'style': 'margin:16px 0 4px' },
+				uci.get('mumudvb', t['.name'], 'name') || t['.name']));
+
+		sec.appendChild(linksBlock(t));
+	});
+
 	sec.appendChild(E('p', { 'class': 'cbi-value-description' },
-		_('Multicast groups are generated from the autoconf_ip4 template; see the Multicast column below.')));
+		_('Every tuner controls its own outputs. Turn off "Multicast output" in a tuner to stop multicast for that stream only.')));
 
 	return sec;
 }
 
 /*
- * 「频道与链接」卡片：从 mumudvb 自己的 4242 取 channels_list.json。
+ * 「频道与链接」卡片：从每个实例自己的 4242 取 channels_list.json。
  * 那边带 Access-Control-Allow-Origin: *，所以浏览器跨端口也能直接读。
+ * 多实例时每路的端口不同，必须按实例分别取。
+ *
+ * 组播 / 单播 / HLS 各列按该实例自己的开关显示，关掉的那一列写 "off"，
+ * 这样一眼能看出某一路到底在往哪儿发。
  */
-function sectionChannels(tuner) {
-	var sec = E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('Channels and links')) ]);
-	var box = E('div', {});
-
-	sec.appendChild(box);
-
-	if (!tuner) {
-		box.appendChild(E('p', { 'class': 'cbi-value-description' }, _('Add a tuner first.')));
-		return sec;
-	}
-
+function channelsBlock(tuner, showTitle) {
 	var cfg = tuner['.name'];
 	var uport = httpPortOf(cfg);
+	var uOn = isOn(uci.get('mumudvb', cfg, 'unicast'));
+	var hOn = isOn(uci.get('mumudvb', cfg, 'hls'));
+	var mOn = mcastOn(cfg);
 
-	box.appendChild(E('p', { 'class': 'cbi-value-description' }, _('Reading channels…')));
+	var box = E('div', {});
+
+	if (showTitle)
+		box.appendChild(E('h4', { 'style': 'margin:16px 0 4px' },
+			uci.get('mumudvb', cfg, 'name') || cfg));
+
+	var body = E('div', {});
+	box.appendChild(body);
+	body.appendChild(E('p', { 'class': 'cbi-value-description' }, _('Reading channels…')));
+
+	if (!uOn) {
+		body.innerHTML = '';
+		body.appendChild(E('p', { 'class': 'cbi-value-description' },
+			_('HTTP unicast is off for this tuner, so its channel list cannot be read from here. HLS still works if enabled.')));
+		return box;
+	}
 
 	fetchJSON(urlFor(uport, '/channels_list.json'), 2500).then(function (list) {
-		box.innerHTML = '';
+		body.innerHTML = '';
 
 		if (!Array.isArray(list) || !list.length) {
-			box.appendChild(E('p', { 'class': 'cbi-value-description' }, _('No channel discovered yet.')));
+			body.appendChild(E('p', { 'class': 'cbi-value-description' }, _('No channel discovered yet.')));
 			return;
 		}
 
@@ -459,22 +512,43 @@ function sectionChannels(tuner) {
 				E('td', { 'class': 'td' }, String(c.number)),
 				E('td', { 'class': 'td' }, c.name + (c.is_up ? '' : ' ' + _('(not ready)'))),
 				E('td', { 'class': 'td' }, String(sid)),
-				E('td', { 'class': 'td' }, c.ip_multicast + ':' + c.port_multicast),
+				E('td', { 'class': 'td' }, mOn
+					? (c.ip_multicast + ':' + c.port_multicast)
+					: E('span', { 'style': 'opacity:.55' }, _('off'))),
 				E('td', { 'class': 'td' }, E('a', {
 					'href': urlFor(uport, '/bysid/' + sid), 'target': '_blank', 'rel': 'noopener'
 				}, '/bysid/' + sid)),
-				E('td', { 'class': 'td' }, E('a', {
-					'href': urlFor(HLS_PORT, '/' + cfg + '/' + sid + '.m3u8'), 'target': '_blank', 'rel': 'noopener'
-				}, sid + '.m3u8'))
+				E('td', { 'class': 'td' }, hOn
+					? E('a', {
+						'href': urlFor(HLS_PORT, '/' + cfg + '/' + sid + '.m3u8'),
+						'target': '_blank', 'rel': 'noopener'
+					}, sid + '.m3u8')
+					: E('span', { 'style': 'opacity:.55' }, _('off')))
 			]));
 		});
 
-		box.appendChild(E('table', { 'class': 'table' }, rows));
+		body.appendChild(E('table', { 'class': 'table' }, rows));
 	}).catch(function () {
-		box.innerHTML = '';
-		box.appendChild(E('p', { 'class': 'cbi-value-description' },
-			_('Cannot read the channel list — HTTP unicast is disabled, the service is not running, or the port is not %s.').format(uport)));
+		body.innerHTML = '';
+		body.appendChild(E('p', { 'class': 'cbi-value-description' },
+			_('Cannot read the channel list — the service is not running, or its HTTP port is not %s.').format(uport)));
 	});
+
+	return box;
+}
+
+function sectionChannels(tuners) {
+	var sec = E('div', { 'class': 'cbi-section' }, [ E('h3', {}, _('Channels and links')) ]);
+
+	if (!tuners || !tuners.length) {
+		sec.appendChild(E('p', { 'class': 'cbi-value-description' }, _('Add a tuner first.')));
+		return sec;
+	}
+
+	if (tuners.length === 1)
+		sec.appendChild(channelsBlock(tuners[0], false));
+	else
+		tuners.forEach(function (t) { sec.appendChild(channelsBlock(t, true)); });
 
 	return sec;
 }
@@ -636,9 +710,30 @@ return view.extend({
 		o.default = 'full';
 		o.modalonly = true;
 
+		/*
+		 * 组播输出开关，按 tuner 独立。
+		 *
+		 * mumudvb 的 multi_p.multicast 恒为 1 —— 源码里没有对应的配置项，
+		 * 真正决定要不要建组播 socket 的是 mumudvb_channels.c:400 的
+		 * `multi_p->multicast && multi_p->multicast_ipv4`。所以把这两项都关掉
+		 * 就是彻底不发组播，只留单播 / HLS。
+		 * 默认值与上游一致：IPv4 开、IPv6 关（multicast.c:45）。
+		 */
+		o = s.option(form.Flag, 'multicast_ipv4', _('Multicast output (IPv4)'),
+			_('Turn this off when this tuner should only serve HTTP unicast or HLS.'));
+		o.default = '1';
+		o.rmempty = false;
+		o.modalonly = true;
+
+		o = s.option(form.Flag, 'multicast_ipv6', _('Multicast output (IPv6)'));
+		o.default = '0';
+		o.rmempty = false;
+		o.modalonly = true;
+
 		o = s.option(form.Value, 'autoconf_ip4', _('Multicast address template'),
 			_('e.g. 239.100.%card.%number — %number is the channel number, %card the adapter.'));
 		o.default = '239.100.%card.%number';
+		o.depends('multicast_ipv4', '1');
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'autoconf_name_template', _('Channel name template'),
@@ -790,23 +885,33 @@ return view.extend({
 		o = s.option(form.Value, 'common_port', _('Multicast port'));
 		o.default = '1234';
 		o.datatype = 'port';
+		o.depends('multicast_ipv4', '1');
+		o.depends('multicast_ipv6', '1');
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'multicast_ttl', _('Multicast TTL'),
 			_('1 = local network only.'));
 		o.default = '2';
 		o.datatype = 'range(1,255)';
+		o.depends('multicast_ipv4', '1');
+		o.depends('multicast_ipv6', '1');
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'multicast_iface4', _('Multicast interface'),
 			_('Interface to send multicast on, e.g. br-lan. Empty = system default.'));
+		o.depends('multicast_ipv4', '1');
+		o.depends('multicast_ipv6', '1');
 		o.modalonly = true;
 
 		o = s.option(form.Flag, 'rtp_header', _('RTP headers (multicast only)'));
+		o.depends('multicast_ipv4', '1');
+		o.depends('multicast_ipv6', '1');
 		o.modalonly = true;
 
 		o = s.option(form.Flag, 'sap', _('SAP announcements'),
 			_('Lets VLC and set-top boxes discover the streams automatically.'));
+		o.depends('multicast_ipv4', '1');
+		o.depends('multicast_ipv6', '1');
 		o.modalonly = true;
 
 		o = s.option(form.Value, 'sap_default_group', _('SAP playlist group'));
@@ -853,7 +958,10 @@ return view.extend({
 
 		return m.render().then(function (formNode) {
 			var tuners = uci.sections('mumudvb', 'tuner') || [];
-			var tuner = tuners[0];
+			var enabled = tuners.filter(function (t) {
+				return uci.get('mumudvb', t['.name'], 'enabled') !== '0';
+			});
+
 			var conflicts = sectionConflicts(tuners);
 			var nodes = [];
 
@@ -862,8 +970,8 @@ return view.extend({
 				nodes.push(conflicts);
 
 			nodes.push(formNode);
-			nodes.push(sectionLinks(tuner));
-			nodes.push(sectionChannels(tuner));
+			nodes.push(sectionLinks(enabled));
+			nodes.push(sectionChannels(enabled));
 
 			return E('div', {}, nodes);
 		});

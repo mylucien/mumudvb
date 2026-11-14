@@ -49,12 +49,6 @@ msgstr "自动修正端口与 HLS 目录"
 msgid "The button only reassigns ports and HLS directories. Multicast addresses are left alone — change autoconf_ip4 yourself if the warning above mentions them."
 msgstr "这个按钮只重新分配端口和 HLS 目录。组播地址不动 —— 如果上面的提示里出现了组播冲突，请自行修改 autoconf_ip4。"
 
-msgid "Output addresses"
-msgstr "输出地址"
-
-msgid "Add a tuner first."
-msgstr "请先添加一个调谐器。"
-
 msgid "Copy"
 msgstr "复制"
 
@@ -69,6 +63,12 @@ msgstr "说明"
 
 msgid "Address"
 msgstr "地址"
+
+msgid "Multicast"
+msgstr "组播"
+
+msgid "One group per channel, built from the address template in this tuner."
+msgstr "每个频道一个组播组，地址由本调谐器的地址模板生成。"
 
 msgid "HTTP unicast"
 msgstr "HTTP 单播"
@@ -85,14 +85,20 @@ msgstr "基于切片，浏览器可直接播；由 %s 端口的网关提供。"
 msgid "iOS Safari may refuse streams whose audio is AC3 — use the HTTP unicast URL there instead."
 msgstr "音频是 AC3 时 iOS Safari 可能拒绝播放，这种情况请用 HTTP 单播地址。"
 
-msgid "Multicast groups are generated from the autoconf_ip4 template; see the Multicast column below."
-msgstr "组播地址由 autoconf_ip4 模板生成，具体值见下表「组播」列。"
+msgid "Output addresses"
+msgstr "输出地址"
 
-msgid "Channels and links"
-msgstr "频道与链接"
+msgid "Add a tuner first."
+msgstr "请先添加一个调谐器。"
+
+msgid "Every tuner controls its own outputs. Turn off \"Multicast output\" in a tuner to stop multicast for that stream only."
+msgstr "每一路的输出都是独立控制的。在某个调谐器里关掉“组播输出”，只会停掉那一种的组播。"
 
 msgid "Reading channels…"
 msgstr "正在读取频道…"
+
+msgid "HTTP unicast is off for this tuner, so its channel list cannot be read from here. HLS still works if enabled."
+msgstr "这一路没开 HTTP 单播，所以这里读不到它的频道列表。如果开了 HLS，HLS 仍然可用。"
 
 msgid "No channel discovered yet."
 msgstr "还没有发现频道。"
@@ -103,17 +109,20 @@ msgstr "名称"
 msgid "SID"
 msgstr "SID"
 
-msgid "Multicast"
-msgstr "组播"
-
 msgid "HTTP TS"
 msgstr "HTTP 单播"
 
 msgid "(not ready)"
 msgstr "（未就绪）"
 
-msgid "Cannot read the channel list — HTTP unicast is disabled, the service is not running, or the port is not %s."
-msgstr "读取频道列表失败：HTTP 单播未启用、服务未运行，或端口不是 %s。"
+msgid "off"
+msgstr "已关闭"
+
+msgid "Cannot read the channel list — the service is not running, or its HTTP port is not %s."
+msgstr "读取频道列表失败 —— 服务未运行，或它的 HTTP 端口不是 %s。"
+
+msgid "Channels and links"
+msgstr "频道与链接"
 
 msgid "MuMuDVB"
 msgstr "MuMuDVB"
@@ -264,6 +273,15 @@ msgstr "full（推荐）"
 
 msgid "none (manual channels)"
 msgstr "none（手动指定频道）"
+
+msgid "Multicast output (IPv4)"
+msgstr "组播输出（IPv4）"
+
+msgid "Turn this off when this tuner should only serve HTTP unicast or HLS."
+msgstr "如果这一路只想走 HTTP 单播或 HLS，就把它关掉。"
+
+msgid "Multicast output (IPv6)"
+msgstr "组播输出（IPv6）"
 
 msgid "Multicast address template"
 msgstr "组播地址模板"
