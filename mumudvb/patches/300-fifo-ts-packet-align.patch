@@ -1,0 +1,144 @@
+--- a/src/dvb.c
++++ b/src/dvb.c
+@@ -436,6 +436,36 @@ void *read_card_thread_func(void* arg)
+ 	return NULL;
+ }
+ 
++/** @brief Find the next TS packet boundary inside a byte stream
++ *
++ * The DVB demux only ever hands out whole packets, but a fifo or a pipe gives
++ * us whatever bytes happen to be queued.  If we start reading in the middle of
++ * a packet, or drop bytes somewhere, the whole stream stays shifted by a
++ * constant offset: every 188 byte window then lands inside a packet, the PIDs
++ * are decoded from garbage and almost everything is thrown away.
++ * Looking for a sync byte that is followed by another one 188 bytes later is
++ * the cheapest reliable way back onto the grid.
++ *
++ * @return offset of the first plausible packet, or len when there is none
++ */
++static unsigned int ts_find_sync(const unsigned char *buf, unsigned int len)
++{
++	unsigned int pos;
++
++	if (len < TS_PACKET_SIZE)
++		return 0;	/* not enough data to tell, keep all of it */
++
++	for (pos = 0; pos + TS_PACKET_SIZE <= len; pos++) {
++		if (buf[pos] != TS_SYNC_BYTE)
++			continue;
++		if (pos + 2 * TS_PACKET_SIZE <= len &&
++		    buf[pos + TS_PACKET_SIZE] != TS_SYNC_BYTE)
++			continue;
++		return pos;
++	}
++	return len;
++}
++
+ /** @brief : Read data from the card
+  * This function have to be called after a poll to ensure there is data to read
+  *
+@@ -443,32 +473,70 @@ void *read_card_thread_func(void* arg)
+ int card_read(int fd_dvr, unsigned char *dest_buffer, card_buffer_t *card_buffer)
+ {
+ 	/* Attempt to read 188 bytes * dvr_buffer_size from /dev/____/dvr */
++	int want = TS_PACKET_SIZE * card_buffer->dvr_buffer_size;
+ 	int bytes_read;
+-	if ((bytes_read = read (fd_dvr, dest_buffer, TS_PACKET_SIZE*card_buffer->dvr_buffer_size)) > 0)
++	unsigned int keep = card_buffer->rsv_len;
++	unsigned int total, rest, skip;
++
++	/* Put the tail of the previous read back in front of the new one so the
++	 * packet we were in the middle of can be completed. */
++	if (keep > 0) {
++		memcpy(dest_buffer, card_buffer->rsv, keep);
++		card_buffer->rsv_len = 0;
++	}
++
++	bytes_read = read (fd_dvr, dest_buffer + keep, want - keep);
++
++	if (bytes_read <= 0)
+ 	{
+-		if((bytes_read>0 )&& (bytes_read % TS_PACKET_SIZE))
++		/* Nothing new: leave the leftover alone, the next call retries. */
++		if (keep > 0) {
++			memcpy(card_buffer->rsv, dest_buffer, keep);
++			card_buffer->rsv_len = keep;
++		}
++		if(bytes_read<0)
+ 		{
+-			log_message( log_module,  MSG_WARN, "Warning : partial packet received len %d\n", bytes_read);
+-			card_buffer->partial_packet_number++;
+-			bytes_read-=bytes_read % TS_PACKET_SIZE;
+-			if(bytes_read<=0)
+-				return 0;
++			if(errno==EOVERFLOW)
++			{
++				log_message( log_module,  MSG_WARN,"Error : DVR buffer overrun \n");
++				card_buffer->overflow_number++;
++			} else if (errno==ENODEV || errno==EFAULT || errno==EBADF) {
++				log_message( log_module,  MSG_ERROR,"Error : DVR device unrecoverable error : %s\n",strerror(errno));
++				exit (ERROR_GENERIC);
++			} else if(errno!=EAGAIN)
++				log_message( log_module,  MSG_WARN,"Error : DVR Read error : %s \n", strerror(errno));
+ 		}
++		return 0;
+ 	}
+-	if(bytes_read<0)
++
++	total = keep + bytes_read;
++
++	/* Back onto the packet grid if we drifted off it. */
++	if (total >= TS_PACKET_SIZE && dest_buffer[0] != TS_SYNC_BYTE)
+ 	{
+-		if(errno==EOVERFLOW)
+-		{
+-			log_message( log_module,  MSG_WARN,"Error : DVR buffer overrun \n");
+-			card_buffer->overflow_number++;
+-		} else if (errno==ENODEV || errno==EFAULT || errno==EBADF) {
+-        		log_message( log_module,  MSG_ERROR,"Error : DVR device unrecoverable error : %s\n",strerror(errno));
+-        		exit (ERROR_GENERIC);
+-		} else if(errno!=EAGAIN)
+-			log_message( log_module,  MSG_WARN,"Error : DVR Read error : %s \n",strerror(errno));
+-		return 0;
++		skip = ts_find_sync(dest_buffer, total);
++		if (skip >= total) {
++			total = 0;
++		} else if (skip > 0) {
++			memmove(dest_buffer, dest_buffer + skip, total - skip);
++			total -= skip;
++		}
++		if (skip > 0)
++			log_message( log_module, MSG_DEBUG,
++				     "Resynchronised on a TS packet boundary, skipped %u bytes\n", skip);
+ 	}
+-	return bytes_read;
++
++	/* Whatever does not fill a whole packet waits for the next read instead
++	 * of being dropped: dropping it shifts the stream for good. */
++	rest = total % TS_PACKET_SIZE;
++	if (rest) {
++		card_buffer->partial_packet_number++;
++		memcpy(card_buffer->rsv, dest_buffer + total - rest, rest);
++		card_buffer->rsv_len = rest;
++		total -= rest;
++	}
++
++	return (int)total;
+ }
+ 
+ 
+--- a/src/mumudvb.h
++++ b/src/mumudvb.h
+@@ -268,6 +268,12 @@ typedef struct card_buffer_t{
+ 	int write_buffer_size; /** @todo put a size for each buffer*/
+ 	/** The number of partial packets received*/
+ 	int partial_packet_number;
++	/** Bytes of an incomplete TS packet left over from the previous read
++	 *  (0 .. TS_PACKET_SIZE-1).  A fifo or a pipe hands out whatever bytes
++	 *  happen to be queued, so a read can stop in the middle of a packet. */
++	int rsv_len;
++	/** The leftover bytes themselves */
++	unsigned char rsv[TS_PACKET_SIZE];
+ 	/** The number of overflow errors*/
+ 	int overflow_number;
+ 	/**The maximum size of the thread buffer (in packets)*/

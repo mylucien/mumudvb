@@ -448,14 +448,23 @@ msgstr "切片写在这里，由 %s 端口的网关按段名对外提供。每�
 msgid "HLS segment length"
 msgstr "HLS 切片长度"
 
-msgid "Seconds per chunk. The directory lives on tmpfs, so longer chunks cost RAM: 10 s takes about 120 MB for three HD services, 2 s about 25 MB. Shorter also means lower latency."
-msgstr "每片秒数。目录在 tmpfs 上，切片越长越占内存：3 个高清台 10 秒约 120MB，2 秒约 25MB。调小同时能降低延迟。"
+msgid "Seconds per chunk. It should be longer than the GOP of the stream, otherwise a chunk may not contain a single keyframe and cannot be cut cleanly. The directory lives on tmpfs, so longer chunks cost RAM: 10 s takes about 120 MB for three HD services, 4 s about 50 MB. Shorter also means lower latency."
+msgstr "每片秒数。切片长度必须大于流的 GOP，否则一片里可能连一个关键帧都没有，就没法在关键帧上切开。目录在 tmpfs 上，切片越长越占内存：3 个高清台 10 秒约 120MB，4 秒约 50MB。调小同时能降低延迟。"
 
-msgid "2 s (recommended)"
-msgstr "2 秒（推荐）"
+msgid "4 s (recommended)"
+msgstr "4 秒（推荐）"
+
+msgid "2 s"
+msgstr "2 秒"
 
 msgid "10 s (mumudvb default)"
 msgstr "10 秒（mumudvb 默认）"
+
+msgid "Cut chunks on a keyframe"
+msgstr "在关键帧上切片"
+
+msgid "Only rotate at a random access point, so a decoder never starts in the middle of a GOP. Without this every chunk begins with undecodable frames and the picture breaks up at each segment boundary, which is what HLS output built from an untouched TS stream usually looks like. Chunks may end up somewhat longer than the segment length; if no keyframe shows up within three segments the cut happens anyway so the playlist keeps moving."
+msgstr "只在随机接入点切新片，解码器就不会从 GOP 中间开始。关掉的话每个切片开头都是无法解码的帧，每次切点都会花屏——这正是裸 TS 直接切 HLS 时的典型现象。开启后切片会比设定长度略长；若连续三片都等不到关键帧，仍会强制切开，以免播放列表卡住不动。"
 
 msgid "Rewrite PAT"
 msgstr "重写 PAT"

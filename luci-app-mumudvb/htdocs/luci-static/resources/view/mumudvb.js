@@ -951,12 +951,18 @@ return view.extend({
 		o.modalonly = true;
 
 		o = s.option(form.ListValue, 'hls_rotate_time', _('HLS segment length'),
-			_('Seconds per chunk. The directory lives on tmpfs, so longer chunks cost RAM: 10 s takes about 120 MB for three HD services, 2 s about 25 MB. Shorter also means lower latency.'));
-		o.value('2', _('2 s (recommended)'));
-		o.value('4', '4 s');
+			_('Seconds per chunk. It should be longer than the GOP of the stream, otherwise a chunk may not contain a single keyframe and cannot be cut cleanly. The directory lives on tmpfs, so longer chunks cost RAM: 10 s takes about 120 MB for three HD services, 4 s about 50 MB. Shorter also means lower latency.'));
+		o.value('4', _('4 s (recommended)'));
+		o.value('2', '2 s');
 		o.value('6', '6 s');
 		o.value('10', _('10 s (mumudvb default)'));
-		o.default = '2';
+		o.default = '4';
+		o.depends('hls', '1');
+		o.modalonly = true;
+
+		o = s.option(form.Flag, 'hls_rotate_iframe', _('Cut chunks on a keyframe'),
+			_('Only rotate at a random access point, so a decoder never starts in the middle of a GOP. Without this every chunk begins with undecodable frames and the picture breaks up at each segment boundary, which is what HLS output built from an untouched TS stream usually looks like. Chunks may end up somewhat longer than the segment length; if no keyframe shows up within three segments the cut happens anyway so the playlist keeps moving.'));
+		o.default = '1';
 		o.depends('hls', '1');
 		o.modalonly = true;
 

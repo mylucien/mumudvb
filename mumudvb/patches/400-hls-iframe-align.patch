@@ -1,0 +1,228 @@
+--- a/src/hls.c
++++ b/src/hls.c
+@@ -63,45 +63,89 @@ int hls_sid_entry_compare(const void *pa, const void *pb) {
+ 	return a[0] - b[0];
+ }
+ 
+-int hls_find_iframe(unsigned char *buf, unsigned int size) {
+-	ts_header_t *header;
+-	af_header_t *af;
+-	unsigned char *h264_packet;
+-
+-	unsigned int pos = 0;
+-
+-	// TODO: detection code needs futher testing on various live traffic
+-	for (; pos < size; pos += TS_PACKET_SIZE) {
+-		header=(ts_header_t *)(buf + pos);
+-
+-		// MPEG-TS encoder signalling
+-		// match 2 (af + no payload) or 3 (af + payload) + RAI = 1
+-		af=(af_header_t *)(buf + pos + TS_HEADER_LEN);
+-    		if (header->adaptation_field_control > 1 && af->random_access_indicator)
+-    		{
+-		    log_message( log_module, MSG_FLOOD,"MPEG-TS RAI found at %d\n", pos);
+-        	    goto exit;
+-    		}
+-
+-		// h264 stream
+-		// match 1 (payload only)
+-    		if (header->adaptation_field_control == 1) {
+-		    h264_packet = buf + pos + TS_HEADER_LEN;
+-    		    int fragment_type = h264_packet[0] & 0x1F;
+-    		    int nal_type = h264_packet[1] & 0x1F;
+-    		    int start_bit = h264_packet[1] & 0x80;
+-
+-    		    if (((fragment_type == 28 || fragment_type == 29) && nal_type == 5 && start_bit == 128) || fragment_type == 5)
+-    		    {
+-    		        log_message( log_module, MSG_FLOOD,"H264 I-Frame found at %d\n", pos);
+-        		goto exit;
+-    		    }
+-    		}
+-        }
+-        return -1; // not found
++/** @brief Locate the first random access point in a TS buffer
++ *
++ * Two signals are tried, the first one being codec agnostic:
++ *   1. the random_access_indicator of an adaptation field on the packet that
++ *      starts a PES (the MPEG-TS way of saying "decoding can start here");
++ *   2. an H.264 IDR NAL unit inside the payload, either right after the PES
++ *      header or as the start fragment of a FU-A unit.
++ *
++ * The buffer must be packet aligned and must start on a packet boundary,
++ * which card_read() guarantees.
++ *
++ * @return byte offset of the packet worth cutting at, -1 if there is none
++ */
++int hls_find_iframe(unsigned char *buf, unsigned int size)
++{
++	unsigned int pos;
++
++	for (pos = 0; pos + TS_PACKET_SIZE <= size; pos += TS_PACKET_SIZE) {
++		unsigned char *pkt = buf + pos;
++		unsigned int afc, pusi, payload_off, payload_len;
++		unsigned char *payload;
++
++		if (pkt[0] != TS_SYNC_BYTE)
++			continue;
++
++		pusi = (pkt[1] & 0x40) ? 1 : 0;
++		afc = (pkt[3] >> 4) & 0x03;
++
++		if (afc == 0)
++			continue;		/* reserved, no payload */
++
++		payload_off = TS_HEADER_LEN;
++
++		if (afc == 2 || afc == 3) {
++			unsigned int af_len = pkt[4];
++
++			/* random_access_indicator: bit 6 of the first
++			 * adaptation field byte */
++			if (pusi && af_len >= 1 && (pkt[5] & 0x40)) {
++				log_message( log_module, MSG_FLOOD, "MPEG-TS RAI found at %u\n", pos);
++				return pos;
++			}
++			if (afc == 2)
++				continue;	/* adaptation field only */
++			payload_off += 1 + af_len;
++		}
+ 
+-        exit:
+-        return pos;
++		if (payload_off >= TS_PACKET_SIZE)
++			continue;
++
++		payload = pkt + payload_off;
++		payload_len = TS_PACKET_SIZE - payload_off;
++
++		if (pusi) {
++			unsigned int es_off, i;
++
++			/* 00 00 01 Ex, then PES packet length, flags and the
++			 * PES header length at offset 8 */
++			if (payload_len < 9 || payload[0] != 0x00 ||
++			    payload[1] != 0x00 || payload[2] != 0x01)
++				continue;
++
++			es_off = 9 + payload[8];
++			if (es_off >= payload_len)
++				continue;	/* header spills into next packet */
++
++			for (i = es_off; i + 4 <= payload_len; i++) {
++				if (payload[i] == 0x00 && payload[i + 1] == 0x00 &&
++				    payload[i + 2] == 0x01 &&
++				    (payload[i + 3] & 0x1f) == 5) {	/* IDR */
++					log_message( log_module, MSG_FLOOD, "H264 IDR found at %u\n", pos);
++					return pos;
++				}
++			}
++		} else if (payload_len >= 2 &&
++			   (payload[0] & 0x1f) == 28 &&	/* FU-A */
++			   (payload[1] & 0x80) &&	/* start fragment */
++			   (payload[1] & 0x1f) == 5) {	/* carrying an IDR */
++			log_message( log_module, MSG_FLOOD, "H264 IDR (FU-A) found at %u\n", pos);
++			return pos;
++		}
++	}
++	return -1;
+ }
+ 
+ int hls_entry_find(int service_id, hls_open_fds_t *hls_fds)
+@@ -169,9 +213,19 @@ int hls_entry_rotate(hls_open_fds_t *hls_entry, unicast_parameters_t *unicast_va
+ 
+ 	if (hls_entry->stream) fclose(hls_entry->stream);
+ 
++	/* how long the chunk we are closing really lasted: waiting for an
++	 * I-frame makes it longer than hls_rotate_time */
++	{
++		unsigned int dur = 0;
++		if (hls_entry->access_time > hls_entry->rotate_time)
++			dur = hls_entry->access_time - hls_entry->rotate_time;
++		hls_entry->filenames[0].duration = dur ? dur : (unsigned int)unicast_vars->hls_rotate_time;
++	}
++
+ 	// shift names in array
+ 	memmove(&hls_entry->filenames[1], &hls_entry->filenames[0], sizeof(hls_entry->filenames[0]) * (hls_entry->filenames_num - 1));
+ 	snprintf(hls_entry->filenames[0].name, sizeof(hls_entry->filenames[0].name), "%d_%u.ts", hls_entry->service_id, access_time);	// construct uniq filename here
++	hls_entry->filenames[0].duration = 0;
+ 
+ 	if (hls_entry->sequence >= hls_entry->filenames_num - 3) { // generate playlist only if we have all chunks written
+ 	    unsigned int playlist_size;
+@@ -181,24 +235,34 @@ int hls_entry_rotate(hls_open_fds_t *hls_entry, unicast_parameters_t *unicast_va
+ 	    // allocate memory for all filenames and playlist text structure
+ 	    char *outbuf = malloc(1024 + hls_entry->filenames_num * (sizeof(hls_entry->filenames[0]) + 64));
+ 
++	    /* TARGETDURATION must cover the longest chunk, and a chunk that
++	     * waited for an I-frame is longer than hls_rotate_time */
++	    unsigned int x;
++	    unsigned int target = unicast_vars->hls_rotate_time;
++	    for (x = hls_entry->filenames_num - 2; x > 0; x--) {
++		if (*hls_entry->filenames[x].name &&
++		    hls_entry->filenames[x].duration > target)
++		    target = hls_entry->filenames[x].duration;
++	    }
++
+ 	    playlist_size = sprintf(
+ 		outbuf,
+ 		"#EXTM3U\n"
+-		"#EXT-X-TARGETDURATION:%d\n"
++		"#EXT-X-TARGETDURATION:%u\n"
+ 		"#EXT-X-VERSION:3\n"
+ 		"#EXT-X-MEDIA-SEQUENCE:%u\n",
+-		unicast_vars->hls_rotate_time, hls_entry->sequence
++		target, hls_entry->sequence
+ 	    );
+ 
+ 	    // cycle via all file entries excluding delete and stream
+-	    unsigned int x;
+ 	    for (x = hls_entry->filenames_num - 2; x > 0; x--) {
+ 		if(*hls_entry->filenames[x].name) {
+ 		    playlist_size += sprintf(
+ 			outbuf + playlist_size,
+-			"#EXTINF:%d.0,\n"
++			"#EXTINF:%u.0,\n"
+ 			"%s\n",
+-			unicast_vars->hls_rotate_time, hls_entry->filenames[x].name
++			hls_entry->filenames[x].duration ? hls_entry->filenames[x].duration : (unsigned int)unicast_vars->hls_rotate_time,
++			hls_entry->filenames[x].name
+ 		    );
+ 		}
+ 	    }
+@@ -413,8 +477,13 @@ void *hls_periodic_task(void* arg)
+ 
+ 		    pthread_mutex_lock(&hls_periodic_lock);
+ 
+-		    // if we waiting for I-frame, we can skip first rotate event, second will be run regardless of need_rotate state
+-		    if (!hls_fds[entry].need_rotate && unicast_vars->hls_rotate_iframe) {
++		    /* When I-frame alignment is on, arm the cut and let
++		     * hls_worker_main() do it right before the next IDR.  We do
++		     * not wait forever though: if no random access point shows up
++		     * within three periods we cut anyway, a slightly broken chunk
++		     * beats a playlist that never advances. */
++		    if (unicast_vars->hls_rotate_iframe &&
++		        hls_fds[entry].rotate_time + 3 * unicast_vars->hls_rotate_time > cur_time) {
+ 			    hls_fds[entry].need_rotate = 1;
+ 		    } else {
+ 			    hls_entry_rotate(&hls_fds[entry], unicast_vars, cur_time);
+--- a/src/hls.h
++++ b/src/hls.h
+@@ -7,6 +7,8 @@
+ 
+ typedef struct hls_file {
+     char name[LEN_MAX];
++    /** real length of this chunk in seconds (EXTINF / TARGETDURATION) */
++    unsigned int duration;
+ } hls_file_t;
+ 
+ typedef struct hls_open_fds {
+--- a/src/unicast_http.c
++++ b/src/unicast_http.c
+@@ -153,7 +153,7 @@ void init_unicast_v(unicast_parameters_t *unicast_vars)
+ 				.hls=0,
+ 				.hls_rotate_time=10,
+ 				.hls_rotate_count=2,
+-				.hls_rotate_iframe=0,
++				.hls_rotate_iframe=1,
+ 				.hls_storage_dir=NULL,
+ 				.hls_playlist_name=NULL,
+ 	 };
