@@ -264,6 +264,74 @@ uci commit mumudvb && /etc/init.d/mumudvb restart
 非 `dvb` 模式下不用填 `freq`，也不会写进配置文件（mumudvb 按
 `read_file_path` > `source_addr` > DVB 卡的顺序挑输入）。
 
+#### 手工频道（`autoconfiguration=none`）：`pids` 必须带上 PMT PID
+
+`autoconfiguration=none` 时频道来自 `/etc/mumudvb/<段名>.conf` 里的
+`new_channel` + `ip=` + `pids=`。这里的 `pids=` 是**白名单**，而 mumudvb 只会
+无条件转发 `mandatory_pid[]` 里那几个（`mumudvb.c:1211` 起的初始化：PAT 0、
+CAT 1、NIT 16、SDT 17、EIT 18、TDT 20，全在 32 以下）。
+
+PMT 不在其中，`autoconfiguration=none` 又没有别的地方去补 `pmt_pid`，于是：
+
+```
+输出里：PAT(0) ✓  SDT(17) ✓  EIT(18) ✓  TDT(20) ✓   PMT(0x03a2) ✗ 一个包都没有
+```
+
+接收端读到 PAT 说"节目 93 的 PMT 在 0x03a2"，回头去找，永远找不到 —— 表现就是
+**有流、有 PSI、但认不出节目**（DTMB 调制器锁不上台，机顶盒显示无节目）。
+音频视频其实都发出来了，只是没有节目单把它们串起来。
+
+所以手工频道必须把 PAT 指向的那个 PMT PID 一起写进去：
+
+```sh
+# 源：Program 93，PMT PID 0x03a2 = 930，视频 0x03a3 = 931，音频 0x03a4~0x03a6
+cat > /etc/mumudvb/card0.conf <<'EOF'
+new_channel
+name=P93
+ip=239.255.1.1
+port=1234
+pids=930 931 932 933 934
+EOF
+```
+
+查 PMT PID 的办法：
+
+```sh
+ffprobe -v error -show_entries program=program_id,pmt_pid -of csv <源>
+# 或者抓一段流，看 PAT 里的 program_map_PID
+```
+
+不想手工数 PID 的话，把 `autoconfiguration` 设成 `full`，让 mumudvb 自己解析
+PAT/PMT 建频道（`autoconf_pat.c` 会填 `pmt_pid`，`autoconf_pmt.c` 再把 ES PID
+加进白名单）。注意自动配置会顺带打开 SAP 广播（`mumudvb.c:755`：组播开着且
+`sap` 未指定时自动置 on），不想要就在配置里写 `sap=0`。
+
+#### LuCI 里保存会丢 `rtp_header`（已修，`retain`）
+
+以前在 LuCI 页面上点一次"保存并应用"，`rtp_header` 就可能消失。根因在
+LuCI 的 `form.js`：
+
+```js
+// AbstractValue.parse() 结尾
+else if (!this.retain)
+    return Promise.resolve(this.remove(section_id));
+```
+
+**被 `depends` 挡住的选项在保存时会被删掉，而不是原样保留**——「看不见」等于
+「删掉」。`rtp_header` 的显示条件是 `multicast_ipv4=1`，只要这个条件不成立
+（关掉组播，或者该字段本身不在段里），它连同 `multicast_iface4`、
+`multicast_ttl`、`common_port`、`sap*` 整组都处于隐藏状态，此时点一次保存，
+这些**用户根本没碰过**的值就全没了。生成的配置少了 `rtp_header=1`，mumudvb
+退回裸 UDP/TS，按 RTP 解的下游（调制器、机顶盒）直接认不出流。
+
+现在这些选项统一加了 `retain = true`（`view/mumudvb.js` 里遍历 tuner 段所有带
+`depends` 的选项），隐藏时保留原值。已经中招的设备用 uci 补回来即可：
+
+```sh
+uci set mumudvb.<段名>.rtp_header='1'
+uci commit mumudvb && /etc/init.d/mumudvb restart
+```
+
 #### RTP 是靠补丁实现的
 
 上游只收**裸 TS**（`recvfrom` 拿到什么就当 TS 解析），RTP 头留着会让同步字节
