@@ -268,6 +268,18 @@ msgstr "自动配置"
 msgid "\"full\" discovers every service of the transponder and follows PID changes."
 msgstr "full 会自动发现转发器内所有节目，并跟随 PID 变化。"
 
+msgid ""
+"With \"none\" you define the channels yourself in the configuration file "
+"(new_channel, ip, port, pids). In that case the pids list must also contain "
+"the PMT PID of the program (the one the PAT points to) — only PID 0..20 is "
+"forwarded unconditionally, so without the PMT the receiver gets PAT/SDT/EIT "
+"but no program information and cannot identify the stream."
+msgstr ""
+"选 none 时频道要自己在配置文件里写（new_channel、ip、port、pids），"
+"此时 pids 里必须带上该节目的 PMT PID（PAT 指向的那个）—— mumudvb 只会"
+"无条件转发 PID 0..20，缺了 PMT，接收端能收到 PAT/SDT/EIT，却拿不到节目"
+"信息，认不出这条流。"
+
 msgid "full (recommended)"
 msgstr "full（推荐）"
 

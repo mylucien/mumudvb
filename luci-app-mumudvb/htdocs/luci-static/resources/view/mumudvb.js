@@ -149,6 +149,13 @@ function restartService() {
 	});
 }
 
+/* autoconf_ip4 模板只在自动配置时参与计算。autoconfiguration=none 的实例用
+   new_channel + ip= 把地址写死在 /etc/mumudvb/<段名>.conf 里，模板写什么都
+   不影响输出；选项缺省时按 full 处理（和 init 脚本里的 ui_default 一致）。 */
+function usesAutoconf(cfg) {
+	return uci.get('mumudvb', cfg, 'autoconfiguration') !== 'none';
+}
+
 /*
  * 多实例冲突检测
  * --------------
@@ -162,7 +169,8 @@ function restartService() {
  *   hls_storage_dir  都写 /tmp/hls -> playlist.m3u8 互相覆盖，切片名是
  *                    <service_id>_<时间戳>.ts，sid 相同直接撞
  *   autoconf_ip4     默认模板带 %card，非 DVB 源的 card 都是 0 -> 两个实例
- *                    把不同频道发到同一批组播地址
+ *                    把不同频道发到同一批组播地址。只对自动配置的实例成立：
+ *                    autoconf=none 时地址来自配置里的 ip=，模板不参与
  *
  * 这里只检测和提示，不偷偷改配置。端口和 HLS 目录是纯本地资源，可以一键
  * 错开；组播地址影响下游播放器（可能已经写死在别处），只报告不动手。
@@ -183,8 +191,12 @@ function tunerInfo(t) {
 		hls: hls,
 		dir: hls ? (uci.get('mumudvb', cfg, 'hls_storage_dir') || '/tmp/hls') : null,
 		/* %number 是每个频道的编号，冲突与否只看前缀，所以保留原样。
-		   组播关掉的实例不参与这项比较，否则会误报。 */
-		net: mcastOn(cfg)
+		   组播关掉的实例不参与这项比较，否则会误报。
+		   autoconfiguration=none 的实例也不参与：它们的地址是在
+		   /etc/mumudvb/<段名>.conf 里用 ip= 写死的，模板根本没用上，而
+		   非 DVB 源的 card 又只能是 0，两边一比必然"冲突"，纯属假警报
+		   （真正撞地址的话，两台实例的 ip= 会撞，那种事模板这边看不出来）。 */
+		net: (mcastOn(cfg) && usesAutoconf(cfg))
 			? (uci.get('mumudvb', cfg, 'autoconf_ip4') || '239.100.%card.%number')
 				.replace(/%card/g, card)
 				.replace(/%server/g, '0')
@@ -725,7 +737,8 @@ return view.extend({
 		o.depends('src_type', 'dvb');
 
 		o = s.option(form.ListValue, 'autoconfiguration', _('Autoconfiguration'),
-			_('"full" discovers every service of the transponder and follows PID changes.'));
+			_('"full" discovers every service of the transponder and follows PID changes.') + ' ' +
+			_('With "none" you define the channels yourself in the configuration file (new_channel, ip, port, pids). In that case the pids list must also contain the PMT PID of the program (the one the PAT points to) — only PID 0..20 is forwarded unconditionally, so without the PMT the receiver gets PAT/SDT/EIT but no program information and cannot identify the stream.'));
 		o.value('full', _('full (recommended)'));
 		o.value('none', _('none (manual channels)'));
 		o.default = 'full';
@@ -982,6 +995,31 @@ return view.extend({
 		o.value('console', _('console (captured by procd/syslog)'));
 		o.value('syslog', _('syslog'));
 		o.modalonly = true;
+
+		/*
+		 * 隐藏即删除：LuCI 保存表单时，被 depends 挡住（DOM 上带 hidden）
+		 * 的选项会走 form.js parse() 的这条分支
+		 *
+		 *     else if (!this.retain)
+		 *         return Promise.resolve(this.remove(section_id));
+		 *
+		 * 也就是"当前看不见" == "从 UCI 里删掉"，不是"保留原值"。后果很具体：
+		 * rtp_header 的显示条件是 multicast_ipv4=1，只要这个条件不成立
+		 * （关掉组播，或者这个字段本身不在段里），它连同
+		 * multicast_iface4 / multicast_ttl / common_port / sap* 整组都是隐藏的，
+		 * 在页面里点一次"保存并应用"，用户根本没碰过的 rtp_header 就被删了；
+		 * 生成的配置少一行 rtp_header=1，mumudvb 退回裸 UDP/TS，
+		 * 按 RTP 解的接收端（DTMB 调制器、机顶盒）直接认不出流。
+		 *
+		 * 这些选项只是"当前模式用不到"，值本身没失效，所以统一 retain：
+		 * 隐藏时原值留着，切回该模式立刻又能用。
+		 */
+		for (var cidx = 0; cidx < s.children.length; cidx++) {
+			var child = s.children[cidx];
+
+			if (child.depends && child.depends.length)
+				child.retain = true;
+		}
 
 		return m.render().then(function (formNode) {
 			var tuners = uci.sections('mumudvb', 'tuner') || [];
