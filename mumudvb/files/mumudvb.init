@@ -223,6 +223,9 @@ start_service() {
 	rm -f "$GEN_DIR/hls_root" "$INST_FILE"
 	# http 输入用的 fifo 全部重建，残留的会让 mumudvb 立刻读到 EOF 空转
 	rm -f "$RUN_DIR"/*.fifo
+	# 失败退避计数一并清掉：显式 start/restart 意味着从头再来，
+	# 而 procd 内部 respawn 不会走这里，退避在源断期间仍然有效
+	rm -f /tmp/mumudvb-*.fail
 
 	config_get_bool enabled main enabled 0
 	[ "$enabled" = 1 ] || return 0
