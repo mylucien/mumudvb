@@ -204,7 +204,10 @@ start_tuner() {
 		procd_set_param command "$PROG" -d -c "$conf"
 		;;
 	esac
-	procd_set_param respawn 3600 5 5
+	# threshold 60：进程活过一分钟就算稳定，崩溃计数清零；
+	# retry 极大：上游 HTTP 源断流时实例会反复退出，默认的 5 次会在十几秒内
+	# 攒满并被 procd 判成 crash loop 永久放弃，源恢复后也不会再拉起。
+	procd_set_param respawn 60 5 999999
 	procd_set_param file "$conf"
 	procd_set_param stdout 1
 	procd_set_param stderr 1
@@ -234,7 +237,7 @@ start_service() {
 
 		procd_open_instance "custom"
 		procd_set_param command "$PROG" -d -c "$file"
-		procd_set_param respawn 3600 5 5
+		procd_set_param respawn 60 5 999999
 		procd_set_param file "$file"
 		procd_set_param stdout 1
 		procd_set_param stderr 1

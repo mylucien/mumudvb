@@ -72,13 +72,20 @@ else
 fi
 SRC_PID=$!
 
-/usr/bin/mumudvb -d -c "$CONF" &
+# mumudvb 启动时会打几十行 "DMX SET PES FILTER : Not a tty"（没有 /dev/dvb 时的
+# 必然噪音）。全部灌进 syslog 的话，源断流、实例反复重启时几分钟就能把 128KB
+# 的环形缓冲冲满，把 pppoe 之类真正有用的日志挤没。改写到 /tmp（tmpfs，不磨损
+# flash），每次启动覆盖，只保留本次。
+MU_LOG="/tmp/mumudvb-$(basename "$CONF" .conf).log"
+/usr/bin/mumudvb -d -c "$CONF" >"$MU_LOG" 2>&1 &
 MU_PID=$!
 
 while :; do
 	if ! kill -0 "$MU_PID" 2>/dev/null; then
 		wait "$MU_PID" 2>/dev/null
-		logger -t mumudvb "httpfeed: mumudvb exited, stopping the feed"
+		RC=$?
+		# 把日志尾几行带到 syslog，不看 /tmp 也能大致判断退出原因
+		logger -t mumudvb "httpfeed: mumudvb exited (rc=$RC), tail: $(tail -n 3 "$MU_LOG" 2>/dev/null | tr '\n' '|' | cut -c1-240)"
 		break
 	fi
 
